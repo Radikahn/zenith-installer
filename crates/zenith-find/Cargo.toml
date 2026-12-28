@@ -1,0 +1,17 @@
+[package]
+name = "zenith-find"
+description = "Finds an installed Need for Speed: Most Wanted (2012) and tells its version"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# Kept this small on purpose: see src/lib.rs.
+[dependencies]
+memchr.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

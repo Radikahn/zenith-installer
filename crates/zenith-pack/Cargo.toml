@@ -1,0 +1,23 @@
+[package]
+name = "zenith-pack"
+description = "Reads a pack, a finished mod in one file, and applies it to the player's own game"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# Read by strangers, so there's little of it: see src/lib.rs. A test looks at what's here.
+[dependencies]
+bytes.workspace = true
+flate2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+zenith-find.workspace = true
+zenith-formats.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

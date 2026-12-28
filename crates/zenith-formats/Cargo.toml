@@ -1,0 +1,30 @@
+[package]
+name = "zenith-formats"
+description = "The files of Need for Speed: Most Wanted (2012) as values, and back to the same bytes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+default = ["zlib-of-the-game"]
+# Packs with the original zlib, which is what gives the game's own bytes. Needs a C compiler for the target, so the
+# library in the game does without: it packs with another one that the game reads as well.
+zlib-of-the-game = ["dep:libz-sys"]
+
+[dependencies]
+bitflags.workspace = true
+bytes.workspace = true
+crc32fast.workspace = true
+flate2.workspace = true
+libz-sys = { workspace = true, optional = true }
+rayon.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

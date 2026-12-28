@@ -1,0 +1,16 @@
+# Files of the game and built outputs never belong here.
+*.BNDL
+*.bndl
+*.BUNDLE
+*.bundle
+*.SPS
+*.dds
+*.DDS
+*.NFS13Save
+*.exe
+*.dll
+*.asi
+*.zmod
+
+/target/
+.DS_Store

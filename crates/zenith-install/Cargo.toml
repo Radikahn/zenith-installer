@@ -1,0 +1,24 @@
+[package]
+name = "zenith-install"
+description = "Puts packs into the copy of the game that Zenith with friends made, and takes them out again"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# Open source, like `zenith-pack`: nothing here may depend on a crate that isn't. A test looks at what's here.
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+zenith-find.workspace = true
+zenith-formats.workspace = true
+zenith-pack.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+flate2.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

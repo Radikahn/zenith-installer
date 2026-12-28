@@ -1,0 +1,57 @@
+# Zenith Installer workspace: only the free, open-source installer crates.
+# Everything is MIT OR Apache-2.0.
+
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+zenith-find = { path = "crates/zenith-find" }
+zenith-formats = { path = "crates/zenith-formats" }
+zenith-install = { path = "crates/zenith-install" }
+zenith-pack = { path = "crates/zenith-pack" }
+
+# Dependencies shared by the five crates above.
+# Only MIT, Apache-2.0, BSD, Zlib, ISC and the like.
+bitflags = "2"
+bytes = "1"
+crc32fast = "1.5"
+# Embeds a Windows manifest (no admin prompt, DPI-aware, system controls) without a resource compiler.
+embed-manifest = "1.5"
+flate2 = "1.1"
+libz-sys = { version = "1.1", default-features = false, features = ["libc", "static"] }
+memchr = "2.8"
+rayon = "1.12"
+schemars = "1.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.11"
+# Win32 bindings for the installer window.
+windows-sys = "0.101"
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2"] }
+
+# Tests
+tempfile = "3"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
