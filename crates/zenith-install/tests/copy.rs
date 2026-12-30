@@ -4,6 +4,10 @@
 mod layer;
 #[path = "../../zenith-pack/tests/made_up/mod.rs"]
 mod made_up;
+#[path = "../../zenith-pack/tests/made_up_models/mod.rs"]
+mod made_up_models;
+#[path = "copy/own.rs"]
+mod own;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -14,9 +18,10 @@ use made_up::*;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
+use zenith_formats::states::StateMachine;
 use zenith_formats::texts::Texts;
-use zenith_formats::{ResourceId, ResourceType as Kind};
-use zenith_install::{Disk, Done, Error, Installer, Now, Pack, Place, State, packs_in};
+use zenith_formats::{Bundle, ResourceId, ResourceType as Kind};
+use zenith_install::{Disk, Done, Error, Installer, MARK, Now, Pack, Place, State, packs_in};
 use zenith_pack::{List, Made, NewFile, Piece, Step, TextStep};
 
 const NEW: &str = "UI/FONTS/9000500.BNDL";
@@ -36,10 +41,7 @@ fn sum(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// What tells our program that this is still the same `Game`. The number is another one each time.
-const MARK: &str = ".zenith-added";
-
-/// Every file with what's in it, but for our mark.
+/// Every file with what's in it, but for our mark: its number is another one each time.
 fn all_in(folder: &Path) -> BTreeMap<String, Vec<u8>> {
     let names = files_in(folder).into_iter().filter(|name| name != MARK);
     names.map(|name| (name.clone(), fs::read(folder.join(name)).unwrap())).collect()
@@ -249,6 +251,386 @@ fn one_that_does_not_fit_stays_out_and_the_others_go_in() {
     assert_eq!(friend.open().look(&shade("Other", 8)), Ok(vec![]));
     assert!(friend.install(&[shade("Other", 8)]).refused.is_empty());
     assert!(friend.open().look(&shade("Third", 7)).unwrap_err().contains("\"Other\""));
+}
+
+/// Pictures of its own on a car, from this number on.
+fn pictures(title: &str, from: u64, count: usize) -> Pack {
+    let made = |block| Made::Bytes {
+        kind: Kind::TEXTURE,
+        block: Some(block),
+        data: vec![Piece::Ours { ours: 32 }],
+        imports: vec![],
+        graphics: vec![],
+    };
+    let puts = (0..count).map(|n| put(ResourceId(from + n as u64), None, n)).collect();
+    let list = List { made: (0..count).map(made).collect(), files: vec![change(FREE_CAR, puts)], ..list() };
+    read(called(list, title, "1"), &vec![&[7; 32][..]; count])
+}
+
+/// The game waits for good if it has no place left for a car. What packs add counts together, whatever form they have.
+#[test]
+fn packs_add_so_much_to_a_car_together() {
+    let friend = friend();
+    let [one, other] = [pictures("One", 0x2000, 60), pictures("Other", 0x3000, 41)];
+    let done = friend.install(&[one.clone(), other.clone(), pictures("Small", 0x4000, 40)]);
+    assert_eq!((done.went_in.len(), done.refused.len()), (2, 1), "{done:?}");
+    let why = "Together with \"One\" it would add 101 parts and pictures to car 60001, and 100 are the most for one \
+               car. Take out one of the others first.";
+    assert_eq!((done.refused[0].title.as_str(), done.refused[0].why.as_str()), ("Other", why));
+    let why = friend.open().look(&other).unwrap_err();
+    assert!(why.starts_with("Together with \"One\" and \"Small\" it would add 141 "), "{why}");
+    // The same ones only have one place.
+    friend.open().look(&pictures("Again", 0x2000, 60)).unwrap();
+    let why = friend.open().look(&pictures("Alone", 0x5000, 101)).unwrap_err();
+    assert!(why.contains("would add 201"), "{why}");
+    let mut copy = friend.open();
+    copy.take_out(&one.sum(), &mut yes).unwrap();
+    assert_eq!(copy.install(&[other], &mut yes).unwrap().went_in.len(), 1);
+    drop(copy);
+    let friend = self::friend();
+    let done = friend.install(&[pictures("Alone", 0x5000, 101)]);
+    let why = "It adds 101 parts and pictures to car 60001, and 100 are the most for one car.";
+    assert_eq!(done.refused[0].why, why);
+    friend.is_as_left();
+}
+
+/// A copy can have large cars that mods have added. So its own files are counted too, with what's in already.
+#[test]
+fn a_copy_that_is_nearly_full_takes_less() {
+    let friend = friend();
+    let many = |from: u64, count: u64| bundle((from..from + count).map(|id| picture(ResourceId(id), 1)));
+    let write = |name: &str, file: Bundle| file.write(friend.game().join("VEHICLES").join(name)).unwrap();
+    for car in 1..=11 {
+        write(&format!("VEH_{}_LO.BNDL", 80_000 + car), many(car * 0x1_0000, 489));
+    }
+    let own = player().bundle(FREE_CAR).iter().count();
+    let one = pictures("One", 0x2000, 60);
+    assert_eq!(friend.open().look(&one), Ok(vec![]));
+    // The files of one design of wheels have some in common, with each other and with the car.
+    write("WHL_CAR_60001.BNDL", many(0x2000, 5));
+    write("WHL_SET_ABC.BNDL", many(0x5000, 5));
+    write("WHL_60001_ABC.BNDL", many(0x5004, 11));
+    assert!(friend.install(&[one]).refused.is_empty());
+    let done = friend.install(&[pictures("Other", 0x3000, 40), words("Words", "1", 1, "ours")]);
+    let needed = 11 * 489 + own + 60 + 15 + 40;
+    let why = format!(
+        "This copy has too many large cars for it. With twelve of them at once, the game would need {needed} places in \
+         its memory for their parts and pictures. It has 5461, and would wait for good."
+    );
+    assert_eq!((done.refused.len(), &done.refused[0].why), (1, &why));
+    assert_eq!(friend.open().look(&pictures("Other", 0x3000, 40)), Err(why));
+    // What has nothing for a car goes in all the same.
+    assert_eq!(friend.titles(), ["One", "Words"]);
+}
+
+/// The list of a car's parts is one resource, and each pack leads its own places in it elsewhere.
+#[test]
+fn packs_with_other_parts_for_one_car_go_in_together() {
+    use made_up_models::{good, states};
+    use zenith_formats::{Import, Resource};
+    use zenith_pack::{Part, Within};
+
+    const LIST: ResourceId = ResourceId(0x910);
+    const RIM: ResourceId = ResourceId(0x920);
+    const WING: ResourceId = ResourceId(0x921);
+    const OTHERS: [ResourceId; 2] = [ResourceId(0x922), ResourceId(0x923)];
+    let list_to = |rim, wing| {
+        let ways = [Import::pointer(rim, 8), Import::pointer(wing, 40)];
+        Resource::new(LIST, Kind::GRAPHICS_SPEC, vec![3; 64]).with_imports(ways)
+    };
+    let player = player();
+    let mut car = player.bundle(FREE_CAR);
+    car.add(good()).unwrap();
+    for part in [RIM, WING].into_iter().chain(OTHERS) {
+        car.add(states([good().id().0; 3]).copy_as(part)).unwrap();
+    }
+    car.add(list_to(RIM, WING)).unwrap();
+    player.put(FREE_CAR, &car);
+    let with_the_car = || {
+        let friend = friend();
+        for folder in ["Base", "Game"] {
+            let path = friend.root().join(folder).join(FREE_CAR);
+            fs::remove_file(&path).unwrap();
+            car.write(&path).unwrap();
+        }
+        friend
+    };
+    let leading = |title: &str, rim, wing| {
+        let ways = zenith_pack::Parts::of(&list_to(rim, wing)).unwrap().imports;
+        let made = Made::Bytes {
+            kind: Kind::GRAPHICS_SPEC,
+            block: Some(0),
+            data: vec![Piece::Theirs(Within { of: 0, part: Part::Data, at: 0, size: 64 })],
+            imports: vec![Piece::Ours { ours: ways.len() as u32 }],
+            graphics: vec![],
+        };
+        let files = vec![change(FREE_CAR, vec![put(LIST, Some(0), 0)])];
+        let list = List { originals: vec![player.original(FREE_CAR, LIST)], made: vec![made], files, ..list() };
+        read(called(list, title, "1"), &[&ways[..]])
+    };
+    let packs = [leading("Rim", OTHERS[0], WING), leading("Wing", RIM, OTHERS[1])];
+    let now = |friend: &Friend| {
+        let there = Bundle::read(friend.game().join(FREE_CAR)).unwrap();
+        let ways = there.require(LIST).unwrap().imports().unwrap();
+        [8, 40].map(|at| ways.iter().find(|way| way.offset == at).unwrap().id)
+    };
+    for (first, second) in [(0, 1), (1, 0)] {
+        for (gone, left) in [(0, [RIM, OTHERS[1]]), (1, [OTHERS[0], WING])] {
+            let friend = with_the_car();
+            for pack in [&packs[first], &packs[second]] {
+                assert_eq!(friend.install(std::slice::from_ref(pack)).refused, []);
+            }
+            assert_eq!(now(&friend), OTHERS, "{first} first");
+            friend.open().take_out(&packs[gone].sum(), &mut yes).unwrap();
+            assert_eq!(now(&friend), left, "{first} first, and {gone} goes");
+            // The place that's still taken gets nothing else, and the free one takes its pack again.
+            let another =
+                if gone == 0 { leading("Another", RIM, OTHERS[0]) } else { leading("Another", OTHERS[1], WING) };
+            assert!(friend.open().look(&another).is_err());
+            assert_eq!(friend.install(std::slice::from_ref(&packs[gone])).refused, []);
+            assert_eq!(now(&friend), OTHERS);
+        }
+    }
+}
+
+/// Without Zenith's library the game has hardly a place left for more of a car, whatever form the pack has.
+#[test]
+fn a_car_gets_nothing_new_without_the_library() {
+    use made_up_models::{good, states};
+    let (friend, player) = (friend(), player());
+    let mut car = player.bundle(FREE_CAR);
+    let parts = states([good().id().0; 3]).copy_as(ResourceId(0x910));
+    car.add(good()).unwrap();
+    car.add(parts.clone()).unwrap();
+    player.put(FREE_CAR, &car);
+    for folder in ["Base", "Game"] {
+        let path = friend.root().join(folder).join(FREE_CAR);
+        fs::remove_file(&path).unwrap();
+        car.write(&path).unwrap();
+    }
+    let originals = vec![player.original(FREE_CAR, parts.id())];
+    let pack = read(one(&player, FREE_CAR, ResourceId(0x920), originals, Made::Copy { of: 0 }), &[]);
+    assert_eq!(pack.list().form(), 2);
+    friend.open().look(&pack).unwrap();
+    fs::remove_file(friend.game().join("dinput8.dll")).unwrap();
+    let of_form_1 = pictures("One", 0x2000, 1);
+    assert_eq!(of_form_1.list().form(), 1);
+    for pack in [&pack, &of_form_1] {
+        let why = friend.open().look(pack).unwrap_err();
+        assert!(why.contains("only has room for that with Zenith's library"), "{why}");
+    }
+    let done = friend.install(&[of_form_1, shade("Shade", 9)]);
+    assert_eq!((&*done.refused[0].title, done.refused.len()), ("One", 1));
+    // What takes the place of something else goes in as before.
+    assert_eq!(friend.titles(), ["Shade"]);
+}
+
+/// Another mod has put other wheels on some of the cars that a pack is for. The player reads which, by the names that
+/// they know, and each once.
+#[test]
+fn two_wheels_for_one_car_are_said_with_its_name() {
+    use made_up_models::{good, states};
+    use zenith_formats::genesys::{Field, Native, Type};
+    use zenith_formats::texts::Language;
+    use zenith_formats::{DatabaseId, Import, Resource};
+    use zenith_pack::{Part, Within};
+
+    const LIST: ResourceId = ResourceId(0x910);
+    const RIMS: [ResourceId; 3] = [ResourceId(0x920), ResourceId(0x921), ResourceId(0x922)];
+    let (int, own) = (ResourceId(0x0100_0000_0000_0001), ResourceId(0x0100_0000_0000_0099));
+    let types = [
+        Type::new(int, Native::Integer, 4, 2),
+        Type::new(own, Native::Object, 16, 2).named("Own").with_fields(vec![Field::new("Name", int, 12, 4)]),
+    ];
+    let list_to =
+        |rim: ResourceId| Resource::new(LIST, Kind::GRAPHICS_SPEC, vec![3; 64]).with_imports([Import::pointer(rim, 8)]);
+    let numbers = [60_001_u32, 60_002, 60_003, 60_004, 60_005, 60_006];
+    let file = |number: u32, end: &str| format!("VEHICLES/VEH_{number}_{end}.BNDL");
+    let car = |number: u32, rim: ResourceId| {
+        let mut data = vec![0; 12];
+        data.extend((number + 100).to_le_bytes());
+        let object = Resource::new(ResourceId::from(DatabaseId::new(number)), Kind::GENESYS_OBJECT, data);
+        let mut car = bundle(types.iter().map(Type::to_resource));
+        car.add(object.with_imports([Import::pointer(own, 0)]).in_stream(3)).unwrap();
+        car.add(good()).unwrap();
+        for rim in RIMS {
+            car.add(states([good().id().0; 3]).copy_as(rim)).unwrap();
+        }
+        car.add(list_to(rim)).unwrap();
+        car
+    };
+    // The fifth has no name, and the last one that of the first.
+    let names = [
+        (60_101, "Fast One"),
+        (60_102, "Slow One \u{E069}"),
+        (60_103, "Old One"),
+        (60_104, "New One"),
+        (60_106, "Fast One"),
+    ];
+    let player = player();
+    let friend = friend();
+    let put_both = |name: &str, base: &Bundle, game: &Bundle| {
+        player.put(name, base);
+        for (folder, bundle) in [("Base", base), ("Game", game)] {
+            let path = friend.root().join(folder).join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let _ = fs::remove_file(&path);
+            bundle.write(&path).unwrap();
+        }
+    };
+    let language = bundle([texts(ENGLISH, 0, &names)]);
+    put_both(&Language::EnglishUs.path(), &language, &language);
+    let rows: Vec<_> = numbers.iter().map(|number| (*number, zenith_formats::sold::THE_GAME)).collect();
+    let rows = bundle([car_list(&rows)]);
+    put_both(CARS, &rows, &rows);
+    for number in numbers {
+        for end in ["HI", "LO"] {
+            put_both(&file(number, end), &car(number, RIMS[0]), &car(number, RIMS[1]));
+        }
+    }
+    let for_these = |numbers: &[u32]| {
+        let files: Vec<_> = numbers.iter().flat_map(|number| ["HI", "LO"].map(|end| file(*number, end))).collect();
+        let ways = zenith_pack::Parts::of(&list_to(RIMS[2])).unwrap().imports;
+        let whole = |of| vec![Piece::Theirs(Within { of, part: Part::Data, at: 0, size: 64 })];
+        let made = Made::Bytes {
+            kind: Kind::GRAPHICS_SPEC,
+            block: Some(0),
+            data: whole(0),
+            imports: vec![Piece::Ours { ours: ways.len() as u32 }],
+            graphics: vec![],
+        };
+        let changes = files.iter().enumerate().map(|(n, file)| change(file, vec![put(LIST, Some(n), 0)]));
+        let originals = files.iter().map(|file| player.original(file, LIST)).collect();
+        read(List { originals, made: vec![made], files: changes.collect(), ..list() }, &[&ways[..]])
+    };
+    for (cars, called) in [
+        (&numbers[..1], "the Fast One"),
+        (&numbers[..2], "the Fast One and the Slow One"),
+        (&numbers[3..5], "the New One and car 60005"),
+        (&[60_001, 60_002, 60_006][..], "the Fast One and the Slow One"),
+        (&numbers[..], "the Fast One, the Slow One, the Old One and 3 more"),
+        (&numbers[..4], "the Fast One, the Slow One, the Old One and 1 more"),
+    ] {
+        let why = friend.open().look(&for_these(cars)).unwrap_err();
+        let expected = format!(
+            "In this copy, a mod of \"Zenith with friends\" has already changed the wheels or other parts of {called}. \
+             Only one of the two can do that."
+        );
+        assert_eq!(why, expected);
+    }
+}
+
+/// The game has one state machine, and each pack with a screen changes it.
+#[test]
+fn packs_with_a_screen_each_go_in_together() {
+    let friend = friend();
+    let [one, other, third, fourth] = ["ONE", "OTHER", "THIRD", "FOURTH"].map(a_screen_called);
+    let done = friend.install(&[one.clone(), other.clone()]);
+    assert_eq!((done.went_in.len(), done.refused.len(), done.notes.len()), (2, 0, 0));
+    let labels = || {
+        let there = zenith_formats::Bundle::read(friend.game().join(TWO)).unwrap();
+        let machine = StateMachine::from_bytes(there.require(STATES).unwrap().data().unwrap()).unwrap();
+        ["ONE", "OTHER", "THIRD"].map(|called| machine.states.iter().any(|state| state.label == called))
+    };
+    assert_eq!(labels(), [true, true, false]);
+
+    // The menu is the same one, and its item leads somewhere else.
+    let again = of_states("Again", |machine| {
+        machine.set_exit(states::MENU, states::ITEMS, states::name("ONE"), states::into(states::ITEMS)).unwrap();
+    });
+    let why = |pack: &Pack| friend.open().look(pack).unwrap_err();
+    assert_eq!(why(&again), "It and \"ONE\" or \"OTHER\" both change where the same menu item or button leads.");
+    let gone = of_states("Gone", |machine| {
+        machine.set_exit(states::GAME, states::DRIVING, states::name("PAUSE"), states::into(states::DRIVING)).unwrap();
+    });
+    assert_eq!(
+        why(&gone),
+        "It and \"ONE\" or \"OTHER\" don't go together: one takes away the way to a screen of the other."
+    );
+    // Whoever puts it in anyway reads the same, with its own name, and no file has changed.
+    let before = all_in(&friend.game());
+    let refused = friend.install(&[again]).refused;
+    assert_eq!((refused.len(), refused[0].title.as_str()), (1, "Again"));
+    assert!(refused[0].why.contains("\"ONE\" or \"OTHER\""), "{}", refused[0].why);
+    assert!(all_in(&friend.game()) == before);
+    friend.install(&[third]);
+    assert_eq!(labels(), [true, true, true]);
+    assert_eq!(
+        why(&fourth),
+        "The game has no room for its screens beside those of \"ONE\", \"OTHER\" or \"THIRD\". Take out one of the packs \
+         first."
+    );
+    // Out in another order than they went in, and one that had to move finds its first place free.
+    friend.open().take_out(&one.sum(), &mut yes).unwrap();
+    assert_eq!(labels(), [false, true, true]);
+    assert!(friend.install(&[fourth]).refused.is_empty());
+    for title in friend.titles() {
+        let sum = friend.open().packs().iter().find(|pack| pack.title == title).unwrap().sum.clone();
+        friend.open().take_out(&sum, &mut yes).unwrap();
+    }
+    friend.is_as_left();
+}
+
+/// Whichever of the two goes, what's left is byte for byte what that one alone gives: its screen, and all that leads there
+/// and back.
+#[test]
+fn one_of_two_screens_goes_and_the_other_stays_whole() {
+    let packs = ["ONE", "OTHER"].map(a_screen_called);
+    for (first, second) in [(0, 1), (1, 0)] {
+        for (gone, stays) in [(0, 1), (1, 0)] {
+            let (both, alone) = (friend(), friend());
+            assert!(both.install(&[packs[first].clone()]).refused.is_empty());
+            assert!(both.install(&[packs[second].clone()]).refused.is_empty());
+            both.open().take_out(&packs[gone].sum(), &mut yes).unwrap();
+            alone.install(&[packs[stays].clone()]);
+            assert!(all_in(&both.game()) == all_in(&alone.game()), "{first} first, and {gone} goes");
+            let there = zenith_formats::Bundle::read(both.game().join(TWO)).unwrap();
+            let machine = StateMachine::from_bytes(there.require(STATES).unwrap().data().unwrap()).unwrap();
+            let called = ["ONE", "OTHER"][stays];
+            let screen = machine.states.iter().find(|state| state.label == called).unwrap().number;
+            let menu = machine.state(states::MENU).unwrap();
+            let way = |from: u32, exit: &str| {
+                let inside = menu.inside.iter().find(|inside| inside.state == from).unwrap();
+                inside.exits.iter().find(|one| one.name == states::name(exit)).unwrap().way.clone()
+            };
+            assert_eq!(way(states::ITEMS, called), states::into(screen));
+            assert_eq!(way(screen, "BACK"), states::into(states::ITEMS));
+        }
+    }
+}
+
+/// Whoever repaired their game first would only then hear that the pack can't go in anyway.
+#[test]
+fn a_script_is_named_before_a_changed_game() {
+    let friend = friend();
+    let player = player();
+    let script = "print('hello')";
+    let made = Made::Bytes {
+        kind: Kind::TEXT_FILE,
+        block: Some(0),
+        data: vec![Piece::Ours { ours: text_file(WIDGET, script).data().unwrap().len() as u32 }],
+        imports: vec![],
+        graphics: vec![],
+    };
+    let data = text_file(WIDGET, script).data().unwrap().to_vec();
+    let pack = read(called(one(&player, ONE, WIDGET, vec![], made), "Script", "1"), &[&data]);
+    let why = |pack: &Pack| friend.open().look(pack).unwrap_err();
+    let alone = why(&pack);
+    assert!(alone.contains("it's a program that would run in the game") && !alone.contains("more place"), "{alone}");
+
+    // Another game than the one that the pack is made for: the widget and the picture are others.
+    let mut other = player.bundle(ONE);
+    for changed in [text_file(WIDGET, r#"{"Text": "from somewhere else, and long enough"}"#), picture(PICTURE, 77)] {
+        other.remove(0, changed.id());
+        other.add(changed).unwrap();
+    }
+    fs::write(friend.root().join("Base").join(ONE), other.to_bytes().unwrap()).unwrap();
+    let both = why(&pack);
+    assert!(both.contains("it's a program that would run in the game"), "{both}");
+    assert!(both.ends_with(" And in one more place."), "{both}");
+    // Without a script it's about the game, as before.
+    let without = why(&shade("Shade", 9));
+    assert!(!without.contains("program") && !without.contains("more place"), "{without}");
 }
 
 #[test]
@@ -823,6 +1205,16 @@ fn only_packs_are_taken_from_a_zip() {
     let broken = zip(&[("a.zmod", b"something else"), ("b.zmod", one.file())]);
     let found = drop(&broken).unwrap();
     assert!(found[0].is_err() && found[1].is_ok());
+
+    // One of a form that nobody here knows yet, beside one that's fine.
+    let moved = Made::Moved { of: 0, meshes: vec![0], by: [1, 0, 0] };
+    let player = player();
+    let mut later =
+        file(made_up::one(&player, FREE_CAR, WIDGET, vec![player.original(FREE_CAR, FREE_PAINT)], moved), &[]);
+    later[8] = zenith_pack::FORM as u8 + 1;
+    let found = drop(&zip(&[("a.zmod", &later), ("b.zmod", one.file())])).unwrap();
+    assert!(found[0].as_ref().unwrap_err().to_string().contains("Get the newest Zenith Installer"), "{found:?}");
+    assert!(found[1].is_ok());
 
     let why = |bytes: &[u8]| drop(bytes).unwrap_err().to_string();
     assert!(why(b"ZMPPACK\n\x01").contains("for a server"));

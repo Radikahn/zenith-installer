@@ -1,4 +1,8 @@
-//! The folder that "Zenith with friends" made: the unchanged game in `Base`, and the one that's played in `Game`.
+//! Where a game is that packs go into. There are two kinds:
+//!
+//! - The folder that "Zenith with friends" made: the unchanged game in `Base`, and the one that's played in `Game`.
+//! - Somebody's own game. There's no second one, so what's unchanged is worked out: the game as it lies there, with the
+//!   originals that we keep in the place of the files that we changed.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -7,10 +11,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde::Deserialize;
-use zenith_find::GAME_PROGRAM;
+use zenith_find::{GAME_PROGRAM, MARK, ORIGINALS};
+use zenith_pack::Game;
 
 use crate::disk::{Look, Seen};
 use crate::error::shown;
+use crate::record::{Name, is_a_bundle};
 use crate::{Error, Result};
 
 /// The unchanged game. It's only read.
@@ -22,9 +28,6 @@ const GAME: &str = "Game";
 const OWN: &str = "Own";
 /// Ours, in there.
 const OURS: &str = "added-mods";
-/// All that we leave in `Game` beside the files that packs change: a number that's in our record too. Once it's gone,
-/// this is another `Game`.
-const MARK: &str = ".zenith-added";
 /// Where "Zenith with friends" writes down which files it put into `Game`.
 const THEIRS: &str = ".mw12/record.json";
 /// The one file that "Zenith with friends" puts into `Game` without writing it into its record: its library. `Base` has
@@ -37,10 +40,47 @@ const USUAL: &str = "Zenith";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Place {
     root: PathBuf,
+    kind: Kind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    /// From "Zenith with friends".
+    Copy,
+    /// Somebody's own game, with the program right in the folder.
+    Own,
 }
 
 impl Place {
-    /// The folder that somebody chose. The one inside of it that they know from playing is fine too.
+    /// The folder that somebody chose, whichever of the two kinds it is. One that could be both is a copy.
+    pub fn of_any(chosen: &Path) -> Result<Self> {
+        let is_copy = chosen.join(GAME).join(GAME_PROGRAM).is_file() || is_in_a_copy(chosen);
+        if is_copy {
+            return Self::of(chosen);
+        }
+        if !chosen.join(GAME_PROGRAM).is_file() {
+            return Err(Error::new(format!(
+                "There's no game in {}. Choose the folder with {GAME_PROGRAM} in it, or the one that \"Zenith with \
+                 friends\" made.",
+                shown(chosen)
+            )));
+        }
+        if chosen.join(THEIRS).exists() {
+            return Err(Error::new(format!(
+                "Zenith built the game in {}, so its files aren't the original ones, and mods are made from those. Choose \
+                 the folder where its store put the game.",
+                shown(chosen)
+            )));
+        }
+        let place = Self { root: chosen.canonicalize().map_err(Error::file(chosen))?, kind: Kind::Own };
+        // Somebody can also come by a link to a part of a copy.
+        if is_in_a_copy(&place.root) {
+            return Self::of(&place.root);
+        }
+        if place.ours().is_symlink() { Err(is_link(&place.ours())) } else { Ok(place) }
+    }
+
+    /// The folder of a copy that somebody chose. The one inside of it that they know from playing is fine too.
     pub fn of(chosen: &Path) -> Result<Self> {
         let is_one = |folder: &Path| folder.join(GAME).join(GAME_PROGRAM).is_file();
         let inside =
@@ -62,7 +102,7 @@ impl Place {
                  \"Zenith with friends\" once, then this."
             )));
         }
-        let place = Self { root: root.canonicalize().map_err(Error::file(root))? };
+        let place = Self { root: root.canonicalize().map_err(Error::file(root))?, kind: Kind::Copy };
         for folder in [place.game(), place.root.join(OWN), place.ours()] {
             if folder.is_symlink() {
                 return Err(is_link(&folder));
@@ -72,12 +112,12 @@ impl Place {
     }
 
     /// Finds it without asking: around this program, then where it was the last time, then beside the program, and then
-    /// where it goes if nobody says otherwise.
+    /// where a copy goes if nobody says otherwise. Where stores put games, `zenith-find` looks.
     pub fn found(program: Option<&Path>, home: Option<&Path>, last: Option<&Path>) -> Option<Self> {
         let around = program.into_iter().flat_map(|program| program.ancestors().skip(1).take(3).map(Path::to_owned));
         let beside = program.and_then(Path::parent).map(|folder| folder.join(USUAL));
         let usual = home.map(|home| home.join(USUAL));
-        around.chain(last.map(Path::to_owned)).chain(beside).chain(usual).find_map(|folder| Self::of(&folder).ok())
+        around.chain(last.map(Path::to_owned)).chain(beside).chain(usual).find_map(|folder| Self::of_any(&folder).ok())
     }
 
     /// The folder as people know it.
@@ -89,16 +129,63 @@ impl Place {
         &self.root
     }
 
-    pub fn base(&self) -> PathBuf {
-        self.root.join(BASE)
+    /// Whether it's somebody's own game, and no copy of it.
+    pub fn is_own(&self) -> bool {
+        self.kind == Kind::Own
     }
 
+    /// Whether there's something in somebody's own game that [`Installer::restore`](crate::Installer::restore) could take
+    /// away.
+    pub fn can_restore(&self) -> bool {
+        self.is_own() && (self.ours().exists() || self.mark().exists())
+    }
+
+    /// The one that's played.
     pub fn game(&self) -> PathBuf {
-        self.root.join(GAME)
+        match self.kind {
+            Kind::Copy => self.root.join(GAME),
+            Kind::Own => self.root.clone(),
+        }
     }
 
     pub(crate) fn ours(&self) -> PathBuf {
-        self.root.join(OWN).join(OURS)
+        match self.kind {
+            Kind::Copy => self.root.join(OWN).join(OURS),
+            // No pack can name a file in there, because of the space.
+            Kind::Own => self.root.join(ORIGINALS),
+        }
+    }
+
+    /// The game with these files in the place of its own, or without one where there's none.
+    pub(crate) fn with(&self, files: impl IntoIterator<Item = (Name, Option<PathBuf>)>) -> Result<Game> {
+        let mut game = Game::open(&self.game())?;
+        if self.is_own() {
+            // The originals are bundles too, and aren't part of the game where they lie.
+            let is_ours = |name: &&str| is_in_ours(name);
+            let ours: Vec<_> = game.bundles().filter(is_ours).map(str::to_owned).collect();
+            ours.iter().for_each(|name| game.put(name, None));
+        }
+        files.into_iter().for_each(|(name, file)| game.put(&name, file));
+        Ok(game)
+    }
+
+    /// The unchanged game. `before` has the files that we changed: see [`with`](Self::with).
+    pub(crate) fn unchanged(&self, before: impl IntoIterator<Item = (Name, Option<PathBuf>)>) -> Result<Game> {
+        match self.kind {
+            Kind::Copy => Ok(Game::open(&self.root.join(BASE))?),
+            Kind::Own => Ok(self.with(before)?.without_added_mods()),
+        }
+    }
+
+    /// An error in the words for this kind of place.
+    pub(crate) fn in_its_words<T>(&self, done: Result<T>) -> Result<T> {
+        if self.is_own() { done.map_err(Error::in_own_game) } else { done }
+    }
+
+    /// Whether our list may have a file with this name. In somebody's own game nothing but the game's data is touched,
+    /// whatever the list says.
+    pub(crate) fn may_have(&self, name: &str) -> bool {
+        !self.is_own() || is_a_bundle(name) && !is_in_ours(name)
     }
 
     pub(crate) fn mark(&self) -> PathBuf {
@@ -133,6 +220,9 @@ impl Place {
         struct Record {
             files: BTreeMap<String, String>,
         }
+        if self.is_own() {
+            return Ok(BTreeMap::new());
+        }
         let path = self.game().join(THEIRS);
         let record: Record = match fs::read(&path) {
             Ok(text) => serde_json::from_slice(&text).map_err(|error| {
@@ -146,12 +236,21 @@ impl Place {
         Ok(record.files.into_iter().map(|(name, sum)| (name.to_ascii_uppercase(), sum)).collect())
     }
 
-    /// What a file has to be if nobody has changed it since "Zenith with friends" was there.
-    pub(crate) fn left(&self, theirs: &BTreeMap<String, String>, name: &str) -> Result<Left> {
+    /// What a file has to be if nobody has changed it since "Zenith with friends" was there. In somebody's own game that's
+    /// what it was `before` the first pack.
+    pub(crate) fn left(
+        &self,
+        theirs: &BTreeMap<String, String>,
+        name: &str,
+        before: impl FnOnce() -> Result<Option<Seen>>,
+    ) -> Result<Left> {
+        if self.is_own() {
+            return Ok(Left::Before(before()?));
+        }
         Ok(match theirs.get(&name.to_ascii_uppercase()) {
             Some(sum) => Left::Made(sum.clone()),
             None if name.eq_ignore_ascii_case(LIBRARY) => Left::Library,
-            None => Left::Unchanged(Look::at(self.base().join(name))?),
+            None => Left::Unchanged(Look::at(self.root.join(BASE).join(name))?),
         })
     }
 
@@ -164,12 +263,28 @@ impl Place {
     }
 }
 
-/// How "Zenith with friends" left a file.
+/// Whether it's in the folder that we have in somebody's own game, however Windows spells that.
+fn is_in_ours(name: &str) -> bool {
+    name.split('/').next().is_some_and(|first| first.eq_ignore_ascii_case(ORIGINALS))
+}
+
+/// Whether this is a part of a copy, under the name that it has there. Mods never go right into `Base`, even if `Game` is
+/// missing.
+fn is_in_a_copy(folder: &Path) -> bool {
+    let (Some(name), Some(around)) = (folder.file_name(), folder.parent()) else { return false };
+    let is_called = |own: &&str| name.eq_ignore_ascii_case(own);
+    [BASE, GAME].iter().any(is_called)
+        && [BASE, GAME, OWN].iter().any(|own| !is_called(own) && around.join(own).is_dir())
+}
+
+/// How a file was left before the first pack.
 pub(crate) enum Left {
     /// One with this sum.
     Made(String),
     /// As it is here, in `Base`.
     Unchanged(Look),
+    /// This, in somebody's own game. Nothing if there was no such file.
+    Before(Option<Seen>),
     /// The [`LIBRARY`]. Nobody wrote down which one it was, so any that isn't ours is as they left it.
     Library,
 }
@@ -179,6 +294,7 @@ impl Left {
         match self {
             Self::Made(sum) => look.has_sum(sum),
             Self::Unchanged(base) => look.is_like(base),
+            Self::Before(before) => look.is(before.as_ref()),
             Self::Library => Ok(true),
         }
     }
@@ -187,6 +303,7 @@ impl Left {
         match self {
             Self::Made(sum) => Ok(seen.is_some_and(|seen| seen.sha256 == *sum)),
             Self::Unchanged(base) => base.is(seen),
+            Self::Before(before) => Ok(before.as_ref() == seen),
             Self::Library => Ok(true),
         }
     }

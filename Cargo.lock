@@ -677,7 +677,7 @@ dependencies = [
 
 [[package]]
 name = "zenith-installer"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "embed-manifest",
  "flate2",
@@ -689,6 +689,7 @@ dependencies = [
  "zenith-formats",
  "zenith-install",
  "zenith-pack",
+ "zip",
 ]
 
 [[package]]

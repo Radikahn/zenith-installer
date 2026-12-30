@@ -7,8 +7,20 @@ use serde_json::Value as Json;
 use zenith_formats::genesys::Path;
 use zenith_formats::{Bundle, BundleFlags, ResourceId, ResourceType};
 
-/// The form that this crate reads. It goes up whenever an older one couldn't read a pack any more.
-pub const FORM: u32 = 1;
+use crate::kind;
+
+/// The newest form that this crate understands. It goes up whenever an older program couldn't read a pack any more, and a
+/// pack has the lowest one that says all of it: see [`List::form`].
+///
+/// 1. What the first public installer reads. It stays as it is.
+/// 2. A car's models: parts of one that moved ([`Made::Moved`]), one of the maker's own ([`Made::Model`]), and which is
+///    drawn when and where. Given out on 28 December 2026, and it stays as it is too.
+pub const FORM: u32 = 2;
+
+/// The newest form that's given out. One above it can still change, so a pack of it would be read wrongly later, or not at
+/// all: [`Pack::read`](crate::Pack::read) takes none, and says that it needs a newer program. Whoever works on the next
+/// form reads it with [`Pack::read_to_try`](crate::Pack::read_to_try).
+pub const GIVEN_OUT: u32 = 2;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -112,6 +124,170 @@ pub enum Made {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         graphics: Vec<Piece>,
     },
+    /// Some parts of a car's model (`Renderable`), by their places in it from the front, each corner moved by so many of
+    /// the smallest steps along each axis that the file knows. The box around each part and the ball around all of them
+    /// are measured anew, and bones that no car has go where they move nothing.
+    Moved { of: usize, meshes: Vec<u16>, by: [i16; 3] },
+    /// A part of a car (`Renderable`) that's the maker's own. It's said as in [`Made::Bytes`], and then read whole.
+    /// That it's somebody's own is written here and not guessed: a row of numbers in it can be the game's by chance.
+    Model {
+        block: usize,
+        data: Vec<Piece>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        imports: Vec<Piece>,
+        graphics: Vec<Piece>,
+    },
+}
+
+/// What a resource is put together from.
+pub(crate) struct Pieces<'a> {
+    pub kind: ResourceType,
+    pub block: Option<usize>,
+    pub data: &'a [Piece],
+    pub imports: &'a [Piece],
+    pub graphics: &'a [Piece],
+}
+
+// Whoever adds something to a pack has to say here which form knows it. That's why nothing is left to "all others", and
+// each part names all its fields: a new one doesn't compile until somebody has thought about it. One that can be left out
+// counts only where it's there.
+
+/// The lowest form that knows all of these.
+fn newest(forms: impl IntoIterator<Item = u32>) -> u32 {
+    forms.into_iter().max().unwrap_or(1)
+}
+
+impl List {
+    /// The form that a pack with this list has: the lowest that knows everything in it.
+    pub fn form(&self) -> u32 {
+        let Self { about, game: _, blocks, originals, made, files } = self;
+        let forms = blocks.iter().map(Block::form).chain(originals.iter().map(Original::form));
+        let forms = forms.chain(made.iter().map(Made::form)).chain(files.iter().map(Change::form));
+        newest(forms.chain([about.form()]))
+    }
+}
+
+impl About {
+    fn form(&self) -> u32 {
+        let Self { title: _, about: _, author: _, version: _, licence: _, credits, mods } = self;
+        newest(credits.iter().map(Credit::form).chain(mods.iter().map(OneMod::form)))
+    }
+}
+
+impl Credit {
+    fn form(&self) -> u32 {
+        let Self { what: _, by: _, licence: _ } = self;
+        1
+    }
+}
+
+impl OneMod {
+    fn form(&self) -> u32 {
+        let Self { title: _, about: _ } = self;
+        1
+    }
+}
+
+impl Block {
+    fn form(&self) -> u32 {
+        let Self { packed: _, size: _ } = self;
+        1
+    }
+}
+
+impl Original {
+    fn form(&self) -> u32 {
+        let Self { kind, file: _, stream: _, id: _, size: _, sum: _ } = self;
+        kind::form(*kind)
+    }
+}
+
+impl Made {
+    fn form(&self) -> u32 {
+        match self {
+            Self::Copy { of: _ } => 1,
+            Self::Fields { of: _, steps } => newest(steps.iter().map(Step::form)),
+            Self::Texts { of: _, steps } => newest(steps.iter().map(TextStep::form)),
+            Self::Bytes { kind, block: _, data, imports, graphics } => {
+                let pieces = [data, imports, graphics].into_iter().flatten().map(Piece::form);
+                newest(pieces.chain([kind::form(*kind)]))
+            }
+            Self::Moved { of: _, meshes: _, by: _ } | Self::Model { block: _, data: _, imports: _, graphics: _ } => 2,
+        }
+    }
+}
+
+impl Step {
+    fn form(&self) -> u32 {
+        match self {
+            Self::Set { at: _, to: _ } | Self::Insert { at: _, to: _ } | Self::Remove { at: _ } => 1,
+            Self::SetLike { at: _, like, but } | Self::InsertLike { at: _, like, but } => {
+                newest(but.iter().map(Self::form).chain([like.form()]))
+            }
+        }
+    }
+}
+
+impl Place {
+    fn form(&self) -> u32 {
+        let Self { of: _, at: _ } = self;
+        1
+    }
+}
+
+impl TextStep {
+    fn form(&self) -> u32 {
+        match self {
+            Self::Ours { number: _, text: _ } | Self::Theirs { number: _, of: _, there: _ } => 1,
+        }
+    }
+}
+
+impl Piece {
+    fn form(&self) -> u32 {
+        match self {
+            Self::Ours { ours: _ } => 1,
+            Self::Changed { changed: within, bytes: _ } | Self::Theirs(within) => within.form(),
+        }
+    }
+}
+
+impl Within {
+    fn form(&self) -> u32 {
+        let Self { of: _, part, at: _, size: _ } = self;
+        match part {
+            Part::Data | Part::Imports | Part::Graphics | Part::Widget => 1,
+        }
+    }
+}
+
+impl Change {
+    fn form(&self) -> u32 {
+        let Self { path: _, new, put, take_out } = self;
+        let forms = new.iter().map(NewFile::form).chain(put.iter().map(Put::form));
+        newest(forms.chain(take_out.iter().map(TakenOut::form)))
+    }
+}
+
+impl NewFile {
+    fn form(&self) -> u32 {
+        let Self { streams: _, default: _ } = self;
+        1
+    }
+}
+
+impl Put {
+    fn form(&self) -> u32 {
+        let Self { stream: _, id: _, was: _, made: _ } = self;
+        1
+    }
+}
+
+impl TakenOut {
+    fn form(&self) -> u32 {
+        let Self { stream: _, id: _, was: _ } = self;
+        1
+    }
 }
 
 /// One change to an object. Paths go by the hashes of fields.
@@ -265,6 +441,19 @@ fn is_zero(stream: &u8) -> bool {
 }
 
 impl Made {
+    /// What it's put together from, if that's how it's made.
+    pub(crate) fn pieces(&self) -> Option<Pieces<'_>> {
+        match self {
+            Self::Bytes { kind, block, data, imports, graphics } => {
+                Some(Pieces { kind: *kind, block: *block, data, imports, graphics })
+            }
+            Self::Model { block, data, imports, graphics } => {
+                Some(Pieces { kind: ResourceType::RENDERABLE, block: Some(*block), data, imports, graphics })
+            }
+            Self::Copy { .. } | Self::Fields { .. } | Self::Texts { .. } | Self::Moved { .. } => None,
+        }
+    }
+
     /// Every original that something is taken from.
     pub fn sources(&self) -> Vec<usize> {
         fn of_steps(steps: &[Step], found: &mut Vec<usize>) {
@@ -277,7 +466,7 @@ impl Made {
         }
         let mut found = Vec::new();
         match self {
-            Self::Copy { of } => found.push(*of),
+            Self::Copy { of } | Self::Moved { of, .. } => found.push(*of),
             Self::Fields { of, steps } => {
                 found.push(*of);
                 of_steps(steps, &mut found);
@@ -289,7 +478,7 @@ impl Made {
                     TextStep::Ours { .. } => None,
                 }));
             }
-            Self::Bytes { data, imports, graphics, .. } => {
+            Self::Bytes { data, imports, graphics, .. } | Self::Model { data, imports, graphics, .. } => {
                 let pieces = [data, imports, graphics].into_iter().flatten();
                 found.extend(pieces.filter_map(|piece| match piece {
                     Piece::Theirs(within) | Piece::Changed { changed: within, .. } => Some(within.of),

@@ -10,8 +10,8 @@
 //! let resource = bundle.only_mut(ResourceType::VEHICLE_LIST)?;
 //! let mut cars = VehicleList::from_bytes(resource.data()?)?;
 //!
-//! let porsche = cars.require(1085007)?.clone();
-//! cars.add(zenith_formats::vehicles::Vehicle { id: 9_000_001, name_id: 9_000_002, ..porsche })?;
+//! let original = cars.require(1085007)?.clone();
+//! cars.add(zenith_formats::vehicles::Vehicle { id: 9_000_001, name_id: 9_000_002, ..original })?;
 //! resource.set_data(cars.to_bytes()?)?;
 //! # Ok(())
 //! # }

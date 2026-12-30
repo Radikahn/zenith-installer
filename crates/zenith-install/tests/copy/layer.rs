@@ -98,6 +98,67 @@ fn it_lies_below_the_packs() {
     friend.is_as_left();
 }
 
+/// The clash can be with any of them, so the player hears of all, and of nobody who has nothing to do with it.
+#[test]
+fn who_changed_the_menus_below_is_named_too() {
+    let two = |machine: Option<&StateMachine>| {
+        let mut bundle = player().bundle(TWO);
+        // Something else in the same file.
+        bundle.remove(0, nameless()).unwrap();
+        if let Some(machine) = machine {
+            bundle.remove(0, STATES).unwrap();
+            bundle.add(resource_of(machine)).unwrap();
+        }
+        bundle.to_bytes().unwrap()
+    };
+    let below = built(|machine| add_screen(machine, "BELOW"));
+    let leads = |exit: &str| {
+        of_states("Another", |machine| {
+            machine.set_exit(states::MENU, states::ITEMS, states::name(exit), states::into(states::ITEMS)).unwrap();
+        })
+    };
+    let says = |friend: &Friend, exit: &str, all: &str| {
+        let why = format!("It and {all} both change where the same menu item or button leads.");
+        assert_eq!(friend.open().look(&leads(exit)).unwrap_err(), why);
+        let refused = friend.install(&[leads(exit)]).refused;
+        assert_eq!(refused.iter().map(|one| one.why.as_str()).collect::<Vec<_>>(), [why]);
+    };
+    let [one, other] = ["ONE", "OTHER"].map(|called| [a_screen_called(called)]);
+
+    let layer = |machine| ready("Everything", "55", vec![(TWO, two(machine))]);
+    let friend = friend();
+    lay(&mut friend.open(), &layer(Some(&below)), &mut yes).unwrap();
+    says(&friend, "BELOW", "\"Everything\"");
+    friend.install(&one);
+    // Whether it's the pack or not, both are named.
+    says(&friend, "BELOW", "\"ONE\" or \"Everything\"");
+    says(&friend, "ONE", "\"ONE\" or \"Everything\"");
+    friend.install(&other);
+    says(&friend, "BELOW", "\"ONE\", \"OTHER\" or \"Everything\"");
+
+    // The file is in the layer, and the menus in it are the game's.
+    let friend = super::friend();
+    lay(&mut friend.open(), &layer(None), &mut yes).unwrap();
+    assert!(friend.install(&one).refused.is_empty());
+    says(&friend, "ONE", "\"ONE\"");
+    friend.install(&other);
+    says(&friend, "ONE", "\"ONE\" or \"OTHER\"");
+
+    // What "Zenith with friends" built has them.
+    let friend = super::friend();
+    let modded = two(Some(&below));
+    let record = json!({ "files": { TEXTS: sum(&friend.left[TEXTS]), TWO: sum(&modded) } });
+    for (name, bytes) in [(TWO, modded), (".mw12/record.json", record.to_string().into_bytes())] {
+        fs::remove_file(friend.game().join(name)).unwrap();
+        fs::write(friend.game().join(name), bytes).unwrap();
+    }
+    says(&friend, "BELOW", "a mod of \"Zenith with friends\"");
+    friend.install(&one);
+    says(&friend, "BELOW", "\"ONE\" or a mod of \"Zenith with friends\"");
+    friend.install(&other);
+    says(&friend, "ONE", "\"ONE\", \"OTHER\" or a mod of \"Zenith with friends\"");
+}
+
 /// Then nothing of the game was kept before it came.
 #[test]
 fn it_comes_first() {

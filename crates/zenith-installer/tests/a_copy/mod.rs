@@ -1,5 +1,8 @@
 //! A made-up copy of the game and packs for it.
 
+// Each test program has its own copy of this, and none needs all of it.
+#![allow(dead_code)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 

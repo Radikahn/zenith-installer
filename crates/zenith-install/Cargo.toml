@@ -1,6 +1,6 @@
 [package]
 name = "zenith-install"
-description = "Puts packs into the copy of the game that Zenith with friends made, and takes them out again"
+description = "Puts packs into a game, and takes them out again"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -1,4 +1,5 @@
-//! Finds the game where stores put it, tells which version a folder has, and knows how much that version has room for.
+//! Finds the game where stores put it, tells which version a folder has and whether the
+//! installer has put mods into it, and knows how much that version has room for.
 //!
 //! ```no_run
 //! use zenith_find::{Places, Version};
@@ -14,10 +15,12 @@
 //! **It stands by itself.** Zenith's first start uses it, and so does the small installer with which players put mods
 //! into their game. So it depends on nothing else of the toolkit, and on hardly anything at all.
 
+mod added;
 mod places;
 mod sizes;
 mod version;
 
+pub use added::{BEFORE, MARK, ORIGINALS, RESTORE, has_added_mods, why_no_mod_from};
 pub use places::{Place, Places, System, real};
 pub use sizes::{FoundCars, Pool, Room, Sizes};
 pub use version::Version;

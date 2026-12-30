@@ -9,7 +9,7 @@ use crate::{Error, Result, WORD};
 
 /// What the edits that may be in a pack change or make: values and texts, pictures, what a surface is made of and drawn
 /// with, letters, what a widget says as JSON, and which screen follows which.
-const CHANGED: [Kind; 10] = [
+const CHANGED: [Kind; 12] = [
     Kind::GENESYS_OBJECT,
     Kind::LANGUAGE,
     Kind::TEXT_FILE,
@@ -17,8 +17,11 @@ const CHANGED: [Kind; 10] = [
     Kind::MATERIAL,
     Kind::SHADER,
     Kind::SHADER_PROGRAM_BUFFER,
-    // Only what it's painted with: see `make`.
+    // Only what it's painted with, or in another way than as bytes: see `make`.
     Kind::RENDERABLE,
+    // Which part of a car is drawn when, and where: see `cars`.
+    Kind::MODEL,
+    Kind::GRAPHICS_SPEC,
     Kind::FONT,
     Kind::HSM_DATA,
 ];
@@ -34,9 +37,16 @@ const BROUGHT_ALONG: [Kind; 7] = [
     Kind::VERTEX_PROGRAM_STATE,
 ];
 
-/// Refuses a kind that no pack may take from the game or put elsewhere in it.
-pub(crate) fn check_original(kind: Kind) -> Result<()> {
-    if CHANGED.contains(&kind) || BROUGHT_ALONG.contains(&kind) { Ok(()) } else { Err(not_on_the_list(kind)) }
+/// The first form of a pack in which there may be anything of this kind.
+pub(crate) fn form(kind: Kind) -> u32 {
+    if [Kind::MODEL, Kind::GRAPHICS_SPEC].contains(&kind) { 2 } else { 1 }
+}
+
+/// Refuses a kind that no pack may take from the game or put elsewhere in it. The world has some of the same kinds as a
+/// car, with more in them than anybody looks at here.
+pub(crate) fn check_original(kind: Kind, is_of_a_car: bool) -> Result<()> {
+    let is_known = CHANGED.contains(&kind) || BROUGHT_ALONG.contains(&kind);
+    if is_known && (form(kind) == 1 || is_of_a_car) { Ok(()) } else { Err(not_on_the_list(kind)) }
 }
 
 /// Refuses a kind that no pack may make out of bytes.

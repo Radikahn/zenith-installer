@@ -1,13 +1,15 @@
 [package]
 name = "zenith-installer"
-description = "The small free program with which a player puts mods into their copy of the game"
-version.workspace = true
+description = "The small free program with which a player puts mods into their game"
+# Its own, and not the workspace's: it's what the program says of itself. It goes up before each release.
+version = "0.2.0"
 edition.workspace = true
 license.workspace = true
 publish = false
 
 [dependencies]
 serde_json.workspace = true
+zenith-find.workspace = true
 zenith-install.workspace = true
 
 [target.'cfg(windows)'.dependencies]
@@ -17,6 +19,7 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Com",
     "Win32_System_Console",
     "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
     "Win32_System_SystemServices",
     "Win32_UI_Controls",
     "Win32_UI_Controls_Dialogs",
@@ -34,9 +37,9 @@ embed-manifest.workspace = true
 flate2.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
-zenith-find.workspace = true
 zenith-formats.workspace = true
 zenith-pack.workspace = true
+zip.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { workspace = true, features = ["Win32_System_Memory"] }

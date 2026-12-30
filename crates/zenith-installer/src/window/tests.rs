@@ -74,9 +74,12 @@ fn files_are_dropped_and_buttons_pressed() {
     let copy = a_copy();
     let (one, two) =
         (copy.drops("a mod.zmod", &words("One & all", 1, "")), copy.drops("b mod.zmod", &words("Two", 2, "")));
-    let (this, worker) = open(&crate::PROGRAM, Some(copy.place()), Vec::new()).unwrap();
+    let (this, worker) = open(&crate::PROGRAM, Start { into: Some(copy.root().to_owned()), files: vec![] }).unwrap();
     wait();
     assert_eq!(written(this, Part::Folder), copy.place().shown());
+    // SAFETY: it only asks about a part of our window.
+    let style = unsafe { GetWindowLongPtrW(GetDlgItem(this, i32::from(Part::Restore as u16)), GWL_STYLE) };
+    assert_eq!(style as u32 & WS_VISIBLE, 0, "that's only for somebody's own game");
     // SAFETY: our window, and a block that's meant for it.
     unsafe { SendMessageW(this, WM_DROPFILES, dropped(&[&one, &two]), 0) };
     wait();

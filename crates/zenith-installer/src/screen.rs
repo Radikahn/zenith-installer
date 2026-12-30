@@ -1,27 +1,59 @@
 //! What the window shows and what its buttons do, without any window: so all of it can be tried on every system.
 //!
 //! The work is done on another thread, by [`work`]. It gets an [`Ask`] and answers with one [`Said`] after the other.
-//! The copy is only open while something is done to it. So "Zenith with friends" can call this program while its window
-//! is there.
+//! The game is only open while something is done to it. So "Zenith with friends" can call this program while its window
+//! is there, and nothing of ours lies in somebody's own game because a window shows it.
 
 use std::borrow::Borrow;
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use zenith_install::{Done, Error, Installer, Listed, Now, Pack, Place, State, on_one_line};
+use zenith_find::{Places, RESTORE};
+use zenith_install::{Done, Error, Installer, Listed, Now, Onlooker, Pack, Place, Restored, State, on_one_line};
 
+use crate::line::Start;
 use crate::{Dropped, More, Program};
 
 /// Something for the other thread to do.
 #[derive(Debug)]
 pub enum Ask {
+    /// Looks for the game, and says what's in it.
+    Find(Around),
     List(Place),
     /// Says what's in these files, and whether it fits.
     Look(Place, Vec<PathBuf>),
     Install(Place, Vec<Offer>),
     TakeOut(Place, String),
     PutBack(Place),
+    Restore(Place),
+}
+
+/// Where the game may be. All of it can be missing.
+#[derive(Debug, Default)]
+pub struct Around {
+    /// This one.
+    pub program: Option<PathBuf>,
+    /// The person's own folder.
+    pub home: Option<PathBuf>,
+    /// Where it was the last time.
+    pub last: Option<PathBuf>,
+    /// Where stores put games, if not on this computer: for tests.
+    pub stores: Option<Places>,
+}
+
+impl Around {
+    /// One, or none, or several of which nobody knows which one is meant.
+    fn games(self) -> Vec<Place> {
+        let Self { program, home, last, stores } = self;
+        if let Some(place) = Place::found(program.as_deref(), home.as_deref(), last.as_deref()) {
+            return vec![place];
+        }
+        let games = stores.unwrap_or_else(Places::of_this_computer).games();
+        games.iter().filter_map(|game| Place::of_any(&game.folder).ok()).collect()
+    }
 }
 
 /// What comes back.
@@ -33,10 +65,23 @@ pub enum Said {
         all: u64,
         is_decided: bool,
     },
-    Listed(Vec<Listed>),
+    Found(Vec<Place>),
+    Listed(There),
     Offers(Vec<Offer>),
+    /// It only works as administrator.
+    NeedsRights,
     /// It's over. What the player should know, first the most important.
     Done(Vec<String>),
+}
+
+/// What's in the game.
+#[derive(Debug, Default)]
+pub struct There {
+    mods: Vec<Listed>,
+    /// What somebody should know about it, mods or not.
+    notes: Vec<String>,
+    /// Whether there's anything that could be taken away to have the original game again.
+    can_restore: bool,
 }
 
 /// Something that was dropped, and what's to say about it.
@@ -62,9 +107,19 @@ enum What {
 pub struct Screen {
     place: Option<Place>,
     pub mods: Vec<Listed>,
+    notes: Vec<String>,
+    can_restore: bool,
     offers: Vec<Offer>,
-    /// Files that came before anybody had said where the copy is.
+    /// Files that came before anybody had said where the game is.
     later: Vec<PathBuf>,
+    /// Those that the offers came from.
+    files: Vec<PathBuf>,
+    /// Whether this program runs as administrator already.
+    pub is_admin: bool,
+    /// Whether it only works as administrator, and nobody has said yet what they want.
+    needs_rights: bool,
+    /// Whether they know what it means that mods go into their own game.
+    is_told: bool,
     /// What's said below, beside the bar.
     pub status: String,
     /// What came of the last thing that was done, as long as nothing new was dropped.
@@ -93,15 +148,22 @@ impl Screen {
     pub fn folder(&self) -> String {
         match &self.place {
             Some(place) => place.shown(),
-            None => "Not found yet. Choose the folder that \"Zenith with friends\" made.".to_owned(),
+            None => "Not found yet. Choose the folder that has the game in it.".to_owned(),
         }
+    }
+
+    /// Beside "Choose files…". Windows keeps files from the Explorer away from a window with an administrator's rights,
+    /// so nobody is told to drop any there.
+    pub fn files_say(&self) -> &'static str {
+        if self.is_admin { "To add mods:" } else { "Drop mods anywhere in this window, or" }
     }
 
     fn idle(&mut self) {
         self.bar = None;
         self.status = match (&self.place, self.waiting()) {
-            (None, _) => "First choose the folder with your copy of the game.".to_owned(),
-            (_, 0) => "Drop a mod anywhere in this window.".to_owned(),
+            (None, _) => "First choose the folder with your game.".to_owned(),
+            (_, 0) if self.is_admin => "Click \"Choose files…\" to add a mod.".to_owned(),
+            (_, 0) => "Drop a mod anywhere in this window, or choose files.".to_owned(),
             (_, 1) => "One mod isn't in the game now. You can put it in again.".to_owned(),
             (_, many) => format!("{many} mods aren't in the game now. You can put them in again."),
         };
@@ -109,6 +171,15 @@ impl Screen {
 
     fn waiting(&self) -> usize {
         self.mods.iter().filter(|one| one.state == State::Waiting).count()
+    }
+
+    /// Whether it's somebody's own game, where the original can come back.
+    pub fn has_restore(&self) -> bool {
+        self.place.as_ref().is_some_and(Place::is_own)
+    }
+
+    pub fn can_restore(&self) -> bool {
+        !self.is_busy() && self.can_restore
     }
 
     pub fn can_put_back(&self) -> bool {
@@ -127,6 +198,33 @@ impl Screen {
 
     // ---- what somebody does. Each gives what's to be done now, if anything is ------------------
 
+    /// Looks for the game first. The files wait until it's there.
+    pub fn find(&mut self, around: Around, files: Vec<PathBuf>) -> Option<Ask> {
+        self.later = files;
+        let ask = self.begin(Ask::Find(around));
+        "Looking for your game…".clone_into(&mut self.status);
+        ask
+    }
+
+    /// Goes on where this program stopped because it needed more rights: with this folder and these files.
+    pub fn go_on_with(&mut self, folder: &Path, files: Vec<PathBuf>) -> Option<Ask> {
+        // Whoever came as far as "Install" has read what comes before it.
+        let is_told = !files.is_empty();
+        self.later = files;
+        let ask = self.choose(folder);
+        self.is_told = is_told;
+        ask
+    }
+
+    /// What there's still to do after the last thing: files that waited.
+    pub fn go_on(&mut self) -> Option<Ask> {
+        if self.is_busy() || self.place.is_none() || self.later.is_empty() {
+            return None;
+        }
+        let files = std::mem::take(&mut self.later);
+        self.drop_files(files)
+    }
+
     pub fn start(&mut self, files: Vec<PathBuf>) -> Option<Ask> {
         if files.is_empty() { self.begin(Ask::List(self.place.clone()?)) } else { self.drop_files(files) }
     }
@@ -136,7 +234,7 @@ impl Screen {
             return None;
         }
         self.bar = Some(0);
-        self.is_decided = false;
+        (self.is_decided, self.needs_rights) = (false, false);
         self.status = "One moment…".to_owned();
         Some(ask)
     }
@@ -145,12 +243,10 @@ impl Screen {
         if self.is_busy() {
             return None;
         }
-        match Place::of(folder) {
+        match Place::of_any(folder) {
             Ok(place) => {
-                self.place = Some(place);
-                self.mods.clear();
-                self.offers.clear();
-                self.news.clear();
+                let (is_admin, later) = (self.is_admin, std::mem::take(&mut self.later));
+                *self = Self { place: Some(place), is_admin, later, ..Self::default() };
                 let files = std::mem::take(&mut self.later);
                 self.start(files)
             }
@@ -164,11 +260,31 @@ impl Screen {
     pub fn drop_files(&mut self, files: Vec<PathBuf>) -> Option<Ask> {
         let Some(place) = self.place.clone() else {
             self.later = files;
-            self.news =
-                vec!["First choose the folder with your copy of the game, above. Then this goes on.".to_owned()];
+            self.news = vec!["First choose the folder with your game, above. Then this goes on.".to_owned()];
             return None;
         };
-        if files.is_empty() { None } else { self.begin(Ask::Look(place, files)) }
+        if files.is_empty() || self.is_busy() {
+            return None;
+        }
+        let new = files.iter().filter(|file| !self.files.contains(file)).cloned().collect::<Vec<_>>();
+        self.files.extend(new);
+        self.begin(Ask::Look(place, files))
+    }
+
+    /// What somebody has to know and agree to before mods go in: once, before the first one goes into their own game.
+    pub fn before_install(&self) -> Option<String> {
+        let is_first = self.has_restore() && self.mods.is_empty() && !self.is_told;
+        (is_first && !self.is_busy() && self.can_install()).then(|| {
+            format!(
+                "This changes your game itself. The original of every changed file is kept, and \"{RESTORE}\" brings \
+                 them all back.\n\nTake your mods out before you play online."
+            )
+        })
+    }
+
+    /// They've read it.
+    pub fn is_fine(&mut self) {
+        self.is_told = true;
     }
 
     pub fn install(&mut self) -> Option<Ask> {
@@ -187,6 +303,52 @@ impl Screen {
 
     pub fn put_back(&mut self) -> Option<Ask> {
         if self.can_put_back() { self.begin(Ask::PutBack(self.place.clone()?)) } else { None }
+    }
+
+    /// What somebody is asked before the original comes back.
+    pub fn before_restore(&self) -> Option<String> {
+        let what = match self.mods.len() {
+            // Our list is gone, or a file was left alone the last time.
+            0 => "This brings back the original of every file that mods have changed, as far as that's possible."
+                .to_owned(),
+            1 => "This takes the mod out of your game and brings back the original of every file that it changed."
+                .to_owned(),
+            many => {
+                format!(
+                    "This takes {many} mods out of your game and brings back the original of every file that they \
+                         changed."
+                )
+            }
+        };
+        self.can_restore().then(|| format!("{what}\n\nGo on?"))
+    }
+
+    pub fn restore(&mut self) -> Option<Ask> {
+        if self.can_restore() { self.begin(Ask::Restore(self.place.clone()?)) } else { None }
+    }
+
+    /// Asked once each time that it turned out to need more rights: whether to start again with them.
+    pub fn asks_for_rights(&mut self) -> Option<Rights> {
+        if self.is_busy() || !std::mem::take(&mut self.needs_rights) || self.is_admin {
+            return None;
+        }
+        let place = self.place.as_ref()?;
+        let all = Start { into: Some(place.root().to_owned()), files: self.files.clone() };
+        let (words, has_files) = match all.words() {
+            Some(words) => (words, true),
+            None => (Start { files: Vec::new(), ..all }.words()?, false),
+        };
+        let then = match (self.files.is_empty(), has_files) {
+            (true, _) => "Then do the same there once more.",
+            (false, true) => "Your files come along, and you press \"Install\" there.",
+            (false, false) => "There are too many files to bring them along, so choose them there once more.",
+        };
+        let says = format!(
+            "Windows only lets an administrator change what's in {}. Nothing was changed.\n\nStart this program again as \
+             administrator? {then}",
+            place.shown()
+        );
+        Some(Rights { says, words })
     }
 
     /// What's decided already is still finished.
@@ -213,6 +375,7 @@ impl Screen {
     pub fn clear(&mut self) {
         if self.can_clear() {
             self.offers.clear();
+            self.files.clear();
             self.news.clear();
             self.idle();
         }
@@ -238,7 +401,19 @@ impl Screen {
                 self.bar = Some(u32::try_from(done.saturating_mul(1000) / all.max(1)).unwrap_or(1000).min(1000));
                 self.status = what;
             }
-            Said::Listed(mods) => self.mods = mods,
+            Said::Found(mut places) => match places.len() {
+                1 => self.place = places.pop(),
+                0 => {}
+                _ => {
+                    let all: Vec<_> = places.iter().map(|place| format!("    {}", place.shown())).collect();
+                    let which = "There's more than one game on this computer. Choose yours with \"Change…\":";
+                    self.news = vec![format!("{which}\n{}", all.join("\n"))];
+                }
+            },
+            Said::Listed(There { mods, notes, can_restore }) => {
+                (self.mods, self.notes, self.can_restore) = (mods, notes, can_restore);
+            }
+            Said::NeedsRights => self.needs_rights = true,
             Said::Offers(offers) => {
                 for offer in offers {
                     // The same once more, or another version of it, counts instead of the first.
@@ -251,7 +426,21 @@ impl Screen {
                 if !news.is_empty() {
                     self.news = news;
                 }
+                if let (true, true, Some(place)) = (self.needs_rights, self.is_admin, &self.place) {
+                    self.news = vec![format!(
+                        "This program runs as administrator already, and Windows still doesn't let it change what's in {}. \
+                         The protection of folders that Windows has can do that, or a virus scanner. Allow this program \
+                         there, then try again. Nothing was changed.",
+                        place.shown()
+                    )];
+                }
+                if self.offers.is_empty() && !self.needs_rights {
+                    self.files.clear();
+                }
                 self.idle();
+                if self.place.is_none() && !self.later.is_empty() && self.news.is_empty() {
+                    self.news = vec!["First choose the folder with your game, above. Then this goes on.".to_owned()];
+                }
                 if self.can_install() {
                     "Read what it says, then press Install.".clone_into(&mut self.status);
                 }
@@ -268,16 +457,34 @@ impl Screen {
         // A reason is longer than its column in the list.
         let waiting = self.mods.iter().filter_map(|one| Some((one, one.why.as_ref()?)));
         let waiting = waiting.map(|(one, why)| format!("\"{}\" waits: {why}", one.title));
-        self.news.iter().cloned().chain(waiting).collect::<Vec<_>>().join("\n\n")
+        // What came of the last thing says the same already.
+        let notes = if self.news.is_empty() { &self.notes[..] } else { &[] };
+        self.news.iter().chain(notes).cloned().chain(waiting).collect::<Vec<_>>().join("\n\n")
     }
 }
 
+/// More rights, if somebody wants to give them.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Rights {
+    /// The question.
+    pub says: String,
+    /// For the program that's started with them.
+    pub words: Vec<OsString>,
+}
+
 impl Offer {
-    fn of(name: String, what: Result<What, Error>, copy: &Installer) -> Self {
+    fn of(name: String, what: Result<What, Error>, copy: &Onlooker) -> Self {
         let (what, seen) = match what {
             Ok(What::Pack(pack)) => {
-                let seen = copy.look(&pack);
+                let seen = copy.look(&pack).and_then(|mut notes| {
+                    let room = copy.room(&pack).map_err(|why| why.to_string())?;
+                    notes.insert(0, format!("It takes about {} more on your disk.", in_words(room)));
+                    Ok(notes)
+                });
                 (What::Pack(pack), seen)
+            }
+            Ok(What::More(more)) if copy.place().is_own() => {
+                (What::More(more), Err("This only goes into a copy that \"Zenith with friends\" made.".to_owned()))
             }
             Ok(what) => (what, Ok(Vec::new())),
             // A stranger gave it that name, also inside of a zip.
@@ -349,6 +556,15 @@ fn thanks(what: &str, by: &str, licence: &str) -> String {
     format!("Thanks to: {what}{by}{licence}")
 }
 
+/// Rounded up. Nobody needs it to the byte.
+fn in_words(bytes: u64) -> String {
+    match bytes.div_ceil(1_000_000) {
+        0 | 1 => "1 MB".to_owned(),
+        few @ ..1_000 => format!("{few} MB"),
+        many => format!("{}.{} GB", many.div_ceil(100) / 10, many.div_ceil(100) % 10),
+    }
+}
+
 fn with_a_capital(text: &str) -> String {
     let mut letters = text.chars();
     letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
@@ -358,60 +574,91 @@ fn with_a_capital(text: &str) -> String {
 pub fn work(program: &Program, ask: Ask, stop: &AtomicBool, say: &mut dyn FnMut(Said)) {
     let news = match do_it(program, ask, stop, say) {
         Ok(news) => news,
-        Err(why) => vec![with_a_capital(&why.to_string())],
+        Err(why) => {
+            if why.needs_rights() {
+                say(Said::NeedsRights);
+            }
+            vec![with_a_capital(&why.to_string())]
+        }
     };
     say(Said::Done(news));
 }
 
 fn do_it(program: &Program, ask: Ask, stop: &AtomicBool, say: &mut dyn FnMut(Said)) -> Result<Vec<String>, Error> {
-    let (Ask::List(place)
-    | Ask::Look(place, _)
-    | Ask::Install(place, _)
-    | Ask::TakeOut(place, _)
-    | Ask::PutBack(place)) = &ask;
-    let mut copy = match Installer::open(place.clone()) {
-        Ok(copy) => copy,
-        Err(why) => {
-            // Nobody has to drop it again only because something else was at work.
-            if let Ask::Install(_, offers) = ask {
-                say(Said::Offers(offers));
-            }
-            return Err(why);
-        }
-    };
     let mut tell = |now: Now| {
         let Now { what, done, all, is_decided } = now;
         say(Said::Now { what: what.to_owned(), done, all, is_decided });
         !stop.load(Ordering::Relaxed)
     };
-    let done = match ask {
-        Ask::List(_) => Ok(Vec::new()),
-        Ask::Look(_, files) => {
-            let offers = look(program, &copy, files, &mut tell);
-            say(Said::Offers(offers));
-            Ok(Vec::new())
+    let (place, done) = match ask {
+        Ask::Find(around) => {
+            let games = around.games();
+            let only = if let [one] = &games[..] { Some(one.clone()) } else { None };
+            say(Said::Found(games));
+            let Some(place) = only else { return Ok(Vec::new()) };
+            (place, Ok(Vec::new()))
         }
-        Ask::Install(_, offers) => match install(&mut copy, &offers, &mut tell) {
-            Ok(done) => Ok(came(&done, "in")),
-            // Nor because the game was running.
-            Err(why) => {
+        Ask::List(place) => (place, Ok(Vec::new())),
+        Ask::Look(place, files) => {
+            let offers = Onlooker::of(&place).map(|copy| look(program, &copy, files, &mut tell));
+            let done = offers.map(|offers| {
                 say(Said::Offers(offers));
-                Err(why)
-            }
-        },
-        Ask::TakeOut(_, sum) => copy.take_out(&sum, &mut tell).map(|done| {
-            let mut news = vec!["It's out again.".to_owned()];
-            news.extend(done.notes);
-            news
-        }),
-        Ask::PutBack(_) => copy.put_back(&mut tell).map(|done| came(&done, "in again")),
+                Vec::new()
+            });
+            (place, done)
+        }
+        Ask::Install(place, offers) => {
+            let done = Installer::open(place.clone()).and_then(|mut copy| install(&mut copy, &offers, &mut tell));
+            // Nobody has to drop it again only because something else was at work, or the game was running.
+            let done = match done {
+                Ok(done) => Ok(came(&done, "in", place.is_own())),
+                Err(why) => {
+                    say(Said::Offers(offers));
+                    Err(why)
+                }
+            };
+            (place, done)
+        }
+        Ask::TakeOut(place, sum) => {
+            let done = Installer::open(place.clone()).and_then(|mut copy| copy.take_out(&sum, &mut tell));
+            let done = done.map(|done| {
+                let mut news = vec!["It's out again.".to_owned()];
+                news.extend(done.notes);
+                news
+            });
+            (place, done)
+        }
+        Ask::PutBack(place) => {
+            let done = Installer::open(place.clone()).and_then(|mut copy| copy.put_back(&mut tell));
+            let done = done.map(|done| came(&done, "in again", place.is_own()));
+            (place, done)
+        }
+        Ask::Restore(place) => {
+            let done = Installer::restore(&place, &mut tell).map(|done| is_back(&done));
+            (place, done)
+        }
     };
     // Also after something went wrong, because the list can be another one then.
-    say(Said::Listed(copy.lowest().into_iter().chain(copy.packs()).cloned().collect()));
+    match there(&place) {
+        Ok(there) => say(Said::Listed(there)),
+        Err(why) if done.is_ok() => return Err(why),
+        // One of the two is enough.
+        Err(_) => {}
+    }
     done
 }
 
-fn look(program: &Program, copy: &Installer, files: Vec<PathBuf>, tell: &mut dyn FnMut(Now) -> bool) -> Vec<Offer> {
+fn there(place: &Place) -> Result<There, Error> {
+    if !place.is_own() {
+        let copy = Installer::open(place.clone())?;
+        let mods = copy.lowest().into_iter().chain(copy.packs()).cloned().collect();
+        return Ok(There { mods, ..There::default() });
+    }
+    let looked = Installer::looked(place)?;
+    Ok(There { mods: looked.packs, notes: looked.notes, can_restore: place.can_restore() })
+}
+
+fn look(program: &Program, copy: &Onlooker, files: Vec<PathBuf>, tell: &mut dyn FnMut(Now) -> bool) -> Vec<Offer> {
     let (mut offers, all) = (Vec::new(), files.len() as u64);
     for (number, file) in files.into_iter().enumerate() {
         let name = file.file_name().unwrap_or(file.as_os_str()).to_string_lossy().into_owned();
@@ -467,14 +714,39 @@ pub fn remember(local: &Path, place: &Place) {
     let _ = fs::write(note, place.shown());
 }
 
-fn came(done: &Done, how: &str) -> Vec<String> {
+fn came(done: &Done, how: &str, is_own: bool) -> Vec<String> {
+    let start = if is_own { "Start the game as always." } else { "Start the game with \"Play\", as always." };
     let mut news = Vec::new();
     match &done.went_in[..] {
         [] => {}
-        [one] => news.push(format!("Done: \"{}\" is {how}. Start the game with \"Play\", as always.", one.title)),
-        many => news.push(format!("Done: {} mods are {how}. Start the game with \"Play\", as always.", many.len())),
+        [one] => news.push(format!("Done: \"{}\" is {how}. {start}", one.title)),
+        many => news.push(format!("Done: {} mods are {how}. {start}", many.len())),
     }
     news.extend(done.refused.iter().map(|one| format!("\"{}\" didn't go in: {}", one.title, one.why)));
+    news.extend(done.notes.iter().cloned());
+    news
+}
+
+/// What came of bringing the original back.
+fn is_back(done: &Restored) -> Vec<String> {
+    let out = match done.out {
+        0 => String::new(),
+        1 => " The mod is out.".to_owned(),
+        many => format!(" {many} mods are out."),
+    };
+    let mut news = Vec::new();
+    if done.left.is_empty() {
+        news.push(format!("Done: your original game is back.{out}"));
+    } else {
+        // An update can bring hundreds of files, all for the same reason.
+        let mut reasons = BTreeMap::<&str, Vec<&str>>::new();
+        for (name, why) in &done.left {
+            reasons.entry(why).or_default().push(name);
+        }
+        let what = if done.left.len() == 1 { "One file was left as it is" } else { "Some files were left as they are" };
+        news.push(format!("Not everything is the original again. {what}, and this says why.{out}"));
+        news.extend(reasons.iter().map(|(why, names)| format!("{}\n{why}", names.join("\n"))));
+    }
     news.extend(done.notes.iter().cloned());
     news
 }

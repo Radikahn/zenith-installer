@@ -5,7 +5,7 @@ mod made_up;
 use made_up::*;
 use serde_json::{Value as Json, json};
 use zenith_formats::{ResourceId, ResourceType as Kind};
-use zenith_pack::{ENDING, List, MAGIC, Made, NewFile, Pack, Piece, Step, TextStep, WORD};
+use zenith_pack::{ENDING, FORM, List, MAGIC, Made, NewFile, Pack, Piece, Step, TextStep, WORD};
 
 const OURS: ResourceId = ResourceId(0x900);
 
@@ -77,8 +77,8 @@ fn other_files_and_damaged_ones() {
         wrong(damaged, "damaged");
     }
     let mut later = good.clone();
-    later[8] = 2;
-    wrong(later, "a newer program");
+    later[8] = FORM as u8 + 1;
+    wrong(later, "this pack has the form 3, and needs a newer program than this one. Get the newest Zenith Installer");
     let mut none = good;
     none[8] = 0;
     wrong(none, "no pack with the form 0");
@@ -248,9 +248,11 @@ fn originals_are_counted() {
 fn only_kinds_on_the_list() {
     // Two of them are how another game of this engine has its objects.
     let others = [Kind(0x12), Kind(0x13), Kind(0x999)];
-    for kind in [Kind::MODEL, Kind::POLYGON_SOUP_LIST, Kind::WAVE, Kind::GENESYS_TYPE].into_iter().chain(others) {
+    for kind in [Kind::POLYGON_SOUP_LIST, Kind::WAVE, Kind::GENESYS_TYPE].into_iter().chain(others) {
         with(|list| list["made"][0]["type"] = json!(kind), &format!("with a {kind}"));
     }
+    // Which part of a car is drawn when comes with form 2, and this says that it's 1.
+    with(|list| list["made"][0]["type"] = json!(Kind::MODEL), "has the form 2");
     // A sound can be copied, and a model of the world can't.
     let player = player();
     let of = |kind: Kind| {
@@ -258,7 +260,8 @@ fn only_kinds_on_the_list() {
         file(one(&player, ONE, OURS, vec![player.original(TWO, OURS)], Made::Copy { of: 0 }), &[])
     };
     player.apply(&Pack::from_bytes(of(Kind::WAVE)).unwrap());
-    wrong(of(Kind::MODEL), "with a Model");
+    let said = read_any(of(Kind::MODEL)).unwrap_err().to_string();
+    assert!(said.contains("with a Model"), "{said}");
 }
 
 /// The game follows what stands in these without a look at whether it leads anywhere.

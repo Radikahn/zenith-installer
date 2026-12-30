@@ -166,6 +166,12 @@ fn a_game_that_was_changed_is_told_apart() {
     // With what the toolkit leaves behind, it's known what it was.
     fs::create_dir(player.root().join(".mw12")).unwrap();
     assert!(player.refuses(&pack).contains("There are mods in this game"));
+    // So it is with what the installer leaves, unless that has all originals in their places.
+    fs::remove_dir(player.root().join(".mw12")).unwrap();
+    fs::write(player.root().join(zenith_find::MARK), "{}").unwrap();
+    assert!(player.refuses(&pack).contains("There are mods in this game"));
+    let problems = Fit::of(&pack, &player.game().without_added_mods()).err().unwrap();
+    assert!(made_up::said(&problems).contains("another mod"));
     fs::remove_file(player.root().join(ONE)).unwrap();
     assert!(player.refuses(&pack).contains("doesn't have this file"));
 }

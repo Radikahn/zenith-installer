@@ -2,7 +2,20 @@
 
 A pack is a finished mod in one file, to give away. It says what changes in the player's own game, and holds no byte of that game. Applied to the unchanged game, it gives the modified bundle files byte for byte.
 
-**Form 1.** `zenith-pack` reads and applies packs, to the unchanged game or [over other packs](#applying-several-packs-together). It knows no recipe and makes none: Zenith does, from a mod that's finished. This form can still change, and until it's settled a pack is for trying on the computer that it was made on. The name of the file ends in `.zmod`.
+`zenith-pack` reads and applies packs, to the unchanged game or [over other packs](#applying-several-packs-together). It knows no recipe and makes none: Zenith does, from a mod that's finished. The name of the file ends in `.zmod`.
+
+## Forms
+
+| Form | What it can say | State |
+|---|---|---|
+| 1 | Everything on this page that isn't marked with another form | **Fixed** since the first public installer, 28 December 2026. What it refuses is fixed too: something unknown in form 1 is refused and never guessed. That's about a pack by itself. Whether two packs go together, a later program can judge more strictly |
+| 2 | Also [a car's models](#a-cars-models): [parts that move](#parts-that-move), some of the maker's own, and which is drawn when and where | **Fixed** since 28 December 2026. The same goes for what it refuses as for form 1. A pack of form 2 needs an installer that's newer than the first one, and the first one says so |
+
+- **A pack has the lowest form that says all of it.** One with nothing of form 2 in it is form 1, byte for byte as before form 2 was there, and whoever has the first installer can use it.
+- **What a pack needs follows from what's in its list,** and is decided in one place, `List::form`. The reader asks the same place, and refuses a pack that says a higher or a lower form than it needs. A new field doesn't compile until its form is said there, and `tests/form_1.rs` has a list of form 1 written out that has to stay as it is.
+- **Only a form that's given out is read.** `GIVEN_OUT` says the newest one, and `FORM` the newest one that's understood. Both are 2 now, and the second goes up first, while somebody works on the next form. `Pack::read` takes nothing above the first, and says of such a pack what it says of one that it has never heard of: that it needs a newer program. Whoever works on the next form calls `Pack::read_to_try` and says the number. This crate asks nobody else for it, no variable and no file, so nobody can be talked into opening it.
+- **A form is given out when `GIVEN_OUT` goes up.** Its date comes into this table with that change. From then on it stays as it is, and whatever is new after form 2 is form 3.
+- **A program that doesn't know the form** says that it needs a newer one. The first installer says no more than that. From form 2 on it also says where one gets it.
 
 ## The file
 
@@ -11,7 +24,7 @@ Everything is little endian.
 | At | | |
 |---|---|---|
 | 0x00 | 8 bytes | `89 5A 50 4B 0D 0A 1A 0A`. As with a PNG, a transfer that takes it for text spoils these, and one sees it at once |
-| 0x08 | u32 | the form, 1. A reader that doesn't know the number says that a newer one is needed |
+| 0x08 | u32 | [the form](#forms), 1 or 2. It stands before the sum, because a later form may have another |
 | 0x0C | 32 bytes | SHA-256 of everything behind it. It finds a damaged download. It proves nothing about who made the pack |
 | 0x2C | u32, u32 | the size of the list, packed and unpacked |
 | 0x34 | | the list: JSON, packed with zlib. Then our own bytes in blocks, each packed for itself, in the order of the list, and each used by exactly one resource. After the last one the file ends |
@@ -50,6 +63,8 @@ A changed file keeps the frame that the game's has.
 | `fields` | An object (0x15) that the game has, changed or copied | Steps in their order: *set* this field, *insert* an element here, *remove* that one. A new element can be "a copy of that one, but …" |
 | `texts` | A list of texts (0x201) | The number and the new text, or "the text with this number in that language" |
 | `bytes` | All others, and whatever the ways above can't say | Pieces: so many bytes from there in that original, so many of ours |
+| `moved` (form 2) | [Parts of a car's model that move](#parts-that-move) | Which model, which of its parts, and how far |
+| `model` (form 2) | [A part of a car](#a-cars-models) that's the maker's own | Pieces, as with `bytes` |
 
 - **A field goes by the hash of its name and an element by its own number,** `0x…[0x655d3f5f=9000512].0x…`, without names. So reading needs no list of names, and two packs that change the same screen can go together later.
 - **The types that an object is read and changed with** are those of the files that its originals name. The same object can lie in files with other types, so the pack names one that has what's needed, and two if none has all of it.
@@ -71,6 +86,15 @@ A changed file keeps the frame that the game's has.
 - The byte before has to be 48 or more, which no bone is. Where the original has 0xFFFF, both bytes become 0 or neither. It's looked at in what comes out, and all the rest of the model has to be as it was, but for the materials it names.
 - **What a stranger can do with it:** bend or spoil how a car looks, because any byte of 48 or more in its graphics can become 0, and not only bones. `zenith-pack` can't tell them apart: that takes the layout of the shader.
 - **Why that leads nowhere:** the graphics of a model are vertices and indices of 16 bits and nothing else. In an index, a byte that becomes 0 makes a smaller number, which still is a corner of the same mesh. 0xFFFF is no index but ends a row of triangles, and half of it would be a large one, so that has its own rule. In a vertex, no number becomes infinite or none by it, as reckoned from how they're stored, not tried in the game.
+
+**A model of the maker's own** ([form 2](#a-cars-models)) is read whole by `zenith-pack` (`model.rs`) before the game has it. Zenith makes such a pack of a mod that puts a wheel of the maker's own on a car. This is what's looked at:
+
+- **One form,** the one that Zenith writes. Each place in the file follows from the counts before it, so nothing overlaps, nothing is left over, and nothing is repaired. What's filled up has to be zeros.
+- **Every index** leads to a corner of its own mesh. **Every bone** is below 48. **Every number** is one, and none is larger than 65504. No corner faces nowhere.
+- **The box around each mesh isn't turned, and it and the ball around all of it** have every corner in them, to a centimetre: the game leaves out what they say isn't in the picture.
+- **How a corner is stored** is taken from the player's own game, by the shader of the mesh's material. If that doesn't come out even with what's there, it's refused.
+- **At most** 64 meshes and 1,000,000 indices for each, and 32 MB for the graphics chip for all models of a pack together. No memory is taken for what a model says about itself.
+- **The list of which model is drawn when** (0x51) has at most 8 models and shows only what it has. It has at most 7 states, and exactly as many distances, but no more than 5. *Looked up*: in all cars of 1.0.0.0 and 1.5.0.0 it's 1 and 1, 3 and 3, 4 and 4, 5 and 5, or 7 and 5.
 
 **A fourth kind of piece may come later:** one that *adds* a repeating pattern of at most 8 bytes to a piece of the original. It isn't in the code, and a reader of this form refuses it.
 
@@ -170,6 +194,75 @@ The player reads one line for each file that's in the way, and that nothing was 
 
 [`Fit::over`](../../crates/zenith-pack/src/over.rs) merges packs over a game that already has other mods in it, as described in [the installer documentation](../installer.md).
 
-## Not in this form
+**The state machine** (0x501) is one resource for the whole game, and every pack with a screen of its own changes it. One that's larger than the game's is refused before it's read, also from a pack by itself: the game has no room for it. Each pack holds it as it's made from the unchanged one, with its new states in places that the game doesn't use, and always in the first of them. So a state's number in a pack says nothing about where it will be: what goes in later gets other places, and nothing else in a pack may count on that number. Two packs with the same exit name at the same item of a menu don't go together, so a name with something of one's own in it is better than `NEW`.
+
+**In an object, a list that both changed** goes together if everything that the game had in it is still there in both, once and in its order. What's new keeps its place between those, and where both put something at the same place, what was there first comes first. So two packs with an item each in the same menu go together, wherever in it they put them. Where something was taken out or moved, or where two elements would have the same number, they don't. Nor do they if both changed the same element without a number and one of them added something: then nobody can tell whether it's still the same element at that place.
+
+- **A list that ascends has to stay so.** The keys of a curve are elements without a number of their own, by their time, and one in the wrong place would spoil the curve without a word. So if the elements ascend in a field with a fraction in all three, and not in what comes of them, the two don't go together. 1.5.0.0 has thousands of such lists (*looked up*: 1,487 of `ModulatingDoubleValue`, the gears of 142 gearboxes, the hours of all 25 `EnvironmentTimeline`). Which field gives the order isn't written anywhere, so if two ascend, both have to.
+- **Whole numbers don't count for that.** They ascend by chance: in 15 of the game's menus, the numbers of the items' texts do.
+- **What this can't see:** a field somewhere else that names an element by its *place* in the list. None is known, and each mod that puts something into the middle has that risk by itself already.
+
+## Parts that move
+
+A car's brakes move in or out with a wheel of another width. Each corner of them is the game's then, and still no row of bytes is. So a pack says only what happened, and the player's game has the rest:
+
+`{"way": "moved", "of": 4, "meshes": [0, 2], "by": [-40, 0, 0]}`
+
+| Part | What | Refused |
+|---|---|---|
+| `of` | The original: a model (0x05) in the file of a car, `VEHICLES/VEH_…` | Anything else |
+| `meshes` | The parts of it that are in the new one, by their places from the front, from 0 on | None, one twice, another order, and one that the model doesn't have |
+| `by` | For each axis, by how many of the file's own steps every corner of them moves. One is 10 m / 32767, about 0.3 mm | More or fewer than three, a fraction, what 16 bits don't hold, and a corner that would come out beyond what they hold |
+
+What comes out has the parts one after the other, laid out as Zenith does it, each with the material of the original's. Two things are made anew:
+
+- **The box around each part and the ball around all of them,** measured from the corners as they're stored. Two programs do that, the one that makes packs and `zenith-pack` from a pack, and both have to calculate the same to the last bit. So it's only `+ - * /`, a square root and rounding, in a fixed order.
+- **A bone that no car has becomes 0 where it moves nothing,** as in each car that Zenith writes.
+
+How a part's corners are stored follows from its material in the same file: that names its shader, and the shader its layout, both wherever the game has them.
+
+*Verified* with 1.5.0.0: with 17 wheel designs of Zenith's on all 93 cars, each of the 11,767 models with moved brakes comes out as Zenith builds it, byte for byte.
+
+## A car's models
+
+*Form 2.* A wheel of somebody's own is four kinds of things in a car's file, and each is looked at in its own way:
+
+| What | How it's said | What has to be true |
+|---|---|---|
+| The model of a part (0x05) | `model` | It's [read whole](#models). That it's the maker's own stands in the pack and isn't guessed, because a row of numbers in it can be the game's by chance. A model among `bytes` is one of the game's with other materials, as in form 1 |
+| What's drawn of a part when (0x51) | `bytes` | It's read whole too, and leads only to models (0x05) in the same file |
+| The list of a car's parts (0x106) | `bytes` | It's the one that was there, and only leads elsewhere: the same bytes, the same places, and in each place something of the same kind as before. It can't be taken out |
+| What it's painted with | `bytes`, as in form 1 | A model of the maker's own leads only to materials that the same pack puts into the same file. Each of those has exactly one shader, at place 8, and that one exactly one layout, at 156, as everywhere in the game: another one elsewhere in the table would say something that the game doesn't go by. Both are the game's own. A pack that puts anything in their place, wherever, gets no model in |
+| A model of the game's, copied, moved, or with other materials | As above, and as in form 1 | In a file that gets any of these, each of its materials is in that file, and wants the same corners as the one that the model had in the game. So the brakes of one car that move don't get into the file of another car that has nothing for them to be made of |
+
+- **Only the file of a car that the game has can get these,** none that's sold separately, and an original of the two new kinds has to come from a car's file.
+- **What's new has a number that the car's file doesn't have:** a model of the maker's own, one that moved, what's drawn of a part when, and each material that a model of the maker's own leads to. Under the game's number, all that leads to the game's part would lead to the new one, and another pack that changes the same part couldn't be told from it.
+- **A new number is one thing in all of the game.** What's in memory under a number isn't loaded again from the next file, so with two things under one number a car could get a part that was made for something else. So a new model, what's drawn of it when, and a material are looked up in every other file, in the unchanged game and over other packs, and in the rest of the same pack. The same thing under the same number is fine. Zenith makes these numbers from the finished bytes (the car's number, the kind, a CRC-32 of all that the part consists of), so the same number is the same part, whichever version of Zenith made it, up to one chance in four billion. But anybody can write a pack, with whatever numbers they like. What's in a picture doesn't count: a file that's too large gets smaller ones under the same number, and a wrong picture only looks wrong. But whatever a pack of form 2 newly brings into a car's file, a picture and a value too, may not have the number of something **of another kind** anywhere. If a picture is in memory first, whatever leads to the model with that number would get the picture. In the unchanged game 1.5.0.0 none of its 61,529 numbers is of two kinds, so there's no exception.
+- **100 new resources for one car's file,** counted in its first stream, which has all that's to be seen of a car. The game keeps those of all loaded cars in one pool with a fixed number of places, and waits for good for a file that finds too few: a race doesn't begin, or the city stops loading. A pack of form 2 with more isn't read, for whichever car. One of form 1 is, because that form stays as it is. But the installer takes no more than 100 for a car **from all packs together**, whatever form they have, and so Zenith makes no pack with more. Zenith's own 17 wheels bring 25 to 45 on the game's cars, and 20 to 33 in the simple file for cars far away.
+
+  *The reckoning, on paper and from the files:* up to twelve different cars can be loaded at once. The largest twelve ask for 2,667 places, with what all cars share, the traffic and all of Zenith's own mods. That's in the worst order: a file needs free places for all that's in it, also for what's there already, so the most are asked for when eleven others are there and the last one has much in common with them. In the order from the largest to the smallest it's 2,649. Each may wear a wheel out of the garage, of at most 101: 1,212. And each may have 100 from packs: 1,200. That's 5,079, and with Zenith's library the pool has 5,461.
+
+  *A copy with many cars that mods have added* can ask for more than 2,667: 3,705 in one with 54 of them. So the installer doesn't trust the 100 alone there. It counts the files of the copy itself, with the packs that are in and the new one: the twelve cars that need the most, each with the largest of its wheels to choose from, and the last with its whole file. If that's more than 5,461, the pack stays out and it says why. That copy comes to 3,774 with its wheels, because its largest cars have none to choose from. With 100 from packs on each of the twelve it's 4,974 at most, and fits [counted from its files, not seen in the game].
+
+  Without Zenith's library the pool has 2,500 places, and the game's own cars can ask for 2,494 of them in version 1.5.0.0, counted the same way. So a copy that has lost the library gets nothing new into a car's file, whatever form the pack has, and no pack of form 2 at all.
+
+  *Somebody's own game* never has the library, so there whatever adds something to a car is refused, and a pack of form 2 too. How much room there is by itself can be counted, and the installer has that already. **It's switched off** (`SEEN_IN` in `crates/zenith-install/src/room.rs`) until it was seen in the game, for each version by itself. It takes the files as they lie there, with whatever somebody else has put into them, together with the originals of those that packs changed, and the new pack. Of the 2,500, **100 stay free**: the count was never held against a game without the library, and with one place too few that game waits for good. In 1.0.0.0 the game's own cars ask for 2,102. So each of them has room for the 100 that packs may add to one car, and all of the largest twelve together for 298. In 1.5.0.0 less than 100 is free before the first pack. The game bears that with its own cars, so what's asked for may be as much as before, and nothing more. That leaves nothing for the 13 cars that make up the most, and between 1 and 29 things for each of the other 80, 9 in the middle [counted from the files, *assumed* for the game]. That the count of 2,494 is the most was looked for with exchanged cars from 144 different starts, and not proved.
+- **32 MB for a car's file.** That's the game's room for all pictures and models of one file, and every car after a larger one is torn. It's counted as the game does, each at a multiple of 128 bytes, with what's there already. The models of all cars in a pack may have 32 MB together.
+- **What a pack takes out is needed by nothing that stays:** no list, model or material in the file leads there any more.
+- **Over other packs, all of it is asked again,** with what those have put there: the room, what each model leads to, and how its corners are stored.
+- **Another mod may have put something of its own into the list of a car's parts.** Or it has led some of its places elsewhere, such as the one for the body, so that a livery can be put on it. The pack's change goes together with both if the list is otherwise as in the unchanged game: without one stretch of whole words, in front of a place that leads somewhere, each word is the same, or a pointer to something behind the stretch that moved by its length. Every place is still there, and each one that's new is in the stretch. Those that the pack changes lead where they did, or already where the pack leads them. Then the pack's parts come to their places, wherever those are now, and all else stays as the other mod has it. If the stretch could be at either of two places, they don't go together. Nobody looks at what's in it, but the pack may take out nothing that it leads to. Anything else doesn't go together. **Two packs with other parts for one car** go by the same rule: they go together if each leads other places elsewhere, and not if both lead the same one to something else, as two with wheels do. ([`parts.rs`](../../crates/zenith-pack/src/parts.rs))
+- **Nor does a pack harm what another one has brought,** whatever form it has. Two can each be fine by themselves, and the second puts another shader behind the material of the first one's model. So if something in a car's file that isn't the unchanged game's would be read in another way than before, or lead to nothing, the two don't go together.
+
+- **Two shaders want the same corners** if their layouts have the same elements: what each is and which one of those, how it's stored, where, and the size of a corner. Of the 150 layouts that the game has, `zenith-pack` can read 55. The other 95 are for the world, its effects and the screens, and no material of a car leads to one, in either version. A model can't come with such a one. In form 1, a shader or a material with one is in nobody's way.
+- **All that's to be seen of a car is in the first stream of its file,** in each of the 197 files of cars in 1.5.0.0 and the 117 in 1.0.0.0. The other three have sounds and values. So in a file whose models change, a pack puts only values and their types into another stream, and no number gets there twice but those of values and types.
+- **What takes a place is of the same kind as what was there,** in every file and in form 1 too.
+
+**Not looked at:**
+
+- Whether the bones and the places of a model make sense on this car, and whether it looks like a wheel. A wrong one looks wrong and doesn't end the game.
+- A model of the game's that stays as it is, while the pack changes the material under its number. That was so in form 1 already. Whoever makes the pack is told.
+- Whether a pack of form 1 brings something into a car's file under a number that is of another kind elsewhere. That form stays as it is.
+
+## Not in any form yet
 
 Files that aren't bundles, a pack for both versions, a mod's own settings, a signature.

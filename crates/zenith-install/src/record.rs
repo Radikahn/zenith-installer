@@ -1,4 +1,4 @@
-//! What we know about a game that packs went into: `Own/added-mods`, beside the `Game`.
+//! What we know about a game that packs went into: `Own/added-mods`, beside the `Game`, or a folder in somebody's own game.
 //!
 //! | In it | What |
 //! |---|---|
@@ -8,10 +8,11 @@
 //! | `before/` | Each of these files as it was before the first pack |
 //! | `new/`, `going.json` | Only while something is changed: what comes, and what it comes to |
 //! | `lock` | Held while this program works |
+//! | `READ ME.txt` | Only in somebody's own game: what this folder is |
 //!
-//! `Game` can be made anew at any time without us, and then nothing of this is true any more but for the packs. So it has
-//! a mark with a number, which the record and `going.json` have too. No path in here says where the game is, so somebody
-//! can move the whole folder.
+//! The `Game` of a copy can be made anew at any time without us, and then nothing of this is true any more but for the
+//! packs. So it has a mark with a number, which the record and `going.json` have too. No path in here says where the game
+//! is, so somebody can move the whole folder.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -20,6 +21,7 @@ use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use zenith_find::BEFORE;
 
 use crate::disk::{Disk, Seen};
 use crate::{Error, Result};
@@ -43,11 +45,22 @@ pub(crate) struct Record {
     pub files: BTreeMap<Name, Changed>,
     /// Made by us, the outer ones first.
     pub folders: Vec<Name>,
+    /// What the last restoring left as it was. Only in somebody's own game.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub left: BTreeMap<Name, Alone>,
 }
 
 impl Default for Record {
     fn default() -> Self {
-        Self { form: FORM, mark: None, lowest: None, packs: Vec::new(), files: BTreeMap::new(), folders: Vec::new() }
+        Self {
+            form: FORM,
+            mark: None,
+            lowest: None,
+            packs: Vec::new(),
+            files: BTreeMap::new(),
+            folders: Vec::new(),
+            left: BTreeMap::new(),
+        }
     }
 }
 
@@ -71,7 +84,7 @@ impl Record {
     /// Everything that somebody has put in, and nothing done yet.
     pub fn where_all_wait(&self, waits: impl Fn(&Listed) -> Listed) -> Self {
         let lowest = self.lowest.as_ref().map(|lowest| Lowest { about: waits(&lowest.about), ..lowest.clone() });
-        Self { lowest, packs: self.packs.iter().map(waits).collect(), ..Self::default() }
+        Self { lowest, packs: self.packs.iter().map(waits).collect(), left: self.left.clone(), ..Self::default() }
     }
 }
 
@@ -106,6 +119,23 @@ pub(crate) struct Changed {
     /// Missing if there was no such file.
     pub before: Option<Seen>,
     pub now: Seen,
+}
+
+/// A file whose original didn't go back.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Alone {
+    pub before: Option<Seen>,
+    pub why: Reason,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Reason {
+    /// Somebody else has changed it since, or an update has.
+    Changed,
+    /// It's still what a pack made, because the original that we kept isn't whole.
+    Damaged,
 }
 
 /// It's decided, and only has to be done: see [`finish`](crate::Installer::open).
@@ -149,13 +179,17 @@ impl Ours {
         self.0.join("new")
     }
     pub fn before(&self) -> PathBuf {
-        self.0.join("before")
+        self.0.join(BEFORE)
     }
     pub fn packs(&self) -> PathBuf {
         self.0.join("packs")
     }
     pub fn layers(&self) -> PathBuf {
         self.0.join("build")
+    }
+    /// For whoever finds our folder in their game.
+    pub fn read_me(&self) -> PathBuf {
+        self.0.join("READ ME.txt")
     }
     /// Short, because Windows has a limit for whole paths.
     pub fn layer(&self, sum: &str) -> PathBuf {
@@ -198,10 +232,7 @@ fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
 }
 
 fn newer() -> Error {
-    Error::new(
-        "The list of the mods in this copy can't be read. A newer version of this program was here, or the list is \
-         damaged. Nothing was changed.",
-    )
+    Error::list()
 }
 
 /// The game can write in its folder, so names from there aren't trusted.
@@ -210,7 +241,13 @@ fn check(form: u32, record: &Record) -> Result<()> {
         return Err(newer());
     }
     let of_the_lowest = record.lowest.iter().flat_map(|lowest| lowest.files.keys().chain(lowest.there.keys()));
-    record.files.keys().chain(&record.folders).chain(of_the_lowest).try_for_each(|name| check_name(name))?;
+    record
+        .files
+        .keys()
+        .chain(&record.folders)
+        .chain(record.left.keys())
+        .chain(of_the_lowest)
+        .try_for_each(|name| check_name(name))?;
     let mut all = record.packs.iter().chain(record.lowest.as_ref().map(|lowest| &lowest.about));
     if all.all(|one| is_a_sum(&one.sum)) { Ok(()) } else { Err(newer()) }
 }
@@ -221,6 +258,11 @@ pub(crate) fn is_a_sum(sum: &str) -> bool {
 
 fn check_name(name: &str) -> Result<()> {
     if is_a_name(name) { Ok(()) } else { Err(newer()) }
+}
+
+/// A bundle of the game's data. All that packs change are.
+pub(crate) fn is_a_bundle(name: &str) -> bool {
+    name.to_ascii_uppercase().ends_with(".BNDL")
 }
 
 /// Whether it stays inside of the folder that it's put behind, on every system.

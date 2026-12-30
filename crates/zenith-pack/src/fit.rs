@@ -20,7 +20,7 @@ use crate::file::MOST_MADE;
 use crate::form::{Change, Made};
 use crate::make::{Source, make_all};
 use crate::text::of_others;
-use crate::{Cause, Error, Game, Pack, Piece, Put, Result, WORD, sum_of};
+use crate::{Cause, Error, Game, Pack, Piece, Put, Result, WORD, cars, sum_of};
 
 /// Everything together that goes into files, unpacked. One resource can go into thousands of them.
 const MOST_WRITTEN: u64 = 16 << 30;
@@ -77,11 +77,13 @@ impl<'a> Fit<'a> {
         may_be_copied(pack, game, &originals).map_err(one)?;
 
         let types = |of: &[usize]| types_of(pack, game, of);
-        let block = |number: usize| pack.block(number);
-        let source = Source { block: &block, originals: &originals, types: &types };
+        let block = |number: usize| pack.own_bytes(number);
+        let layout = |of: usize, material| game.layout(&pack.list().originals[of].file, material);
+        let source = Source { block: &block, originals: &originals, types: &types, layout: &layout };
         let made = make_all(&pack.list().made, &source, MOST_MADE).map_err(one)?;
         let fit = Self { pack, game, made };
         fit.is_allowed(&originals)?;
+        cars::check_all(&fit, &originals, game)?;
         fit.is_not_too_much().map_err(one)?;
         Ok(fit)
     }
@@ -186,7 +188,7 @@ impl<'a> Fit<'a> {
                     add_types(&mut types, &self.game.types_in(path)?);
                 }
                 if let Some(made) = made {
-                    is_readable(&self.pack.list().made[made], &self.made[made], &types)?;
+                    is_readable(&self.pack.list().made[made], &self.made[made], before, &types)?;
                 }
                 self.game.was_unreadable();
                 sold::refuse(before, after, &types, &is_sold).map_err(|refusal| {
@@ -401,7 +403,7 @@ fn is_sold(pack: &Pack, game: &Game, of: usize, original: &Resource) -> Result<b
 
 /// What bytes give, read once and whole, where this crate can: the game doesn't look before it follows them. The other
 /// ways of making something write it themselves, or take what the game has. JSON is looked at in [`is_no_program`].
-fn is_readable(made: &Made, resource: &Resource, types: &Types) -> Result<()> {
+fn is_readable(made: &Made, resource: &Resource, before: Option<&Resource>, types: &Types) -> Result<()> {
     if !matches!(made, Made::Bytes { .. }) {
         return Ok(());
     }
@@ -409,6 +411,14 @@ fn is_readable(made: &Made, resource: &Resource, types: &Types) -> Result<()> {
         ResourceType::GENESYS_OBJECT => drop(types.read(resource)?),
         ResourceType::LANGUAGE => drop(Texts::from_bytes(resource.data()?)?),
         ResourceType::HSM_DATA => {
+            // In place of anything but another one it's refused anyway, whatever is in it.
+            let Some(before) = before.filter(|before| before.kind() == resource.kind()) else { return Ok(()) };
+            // Before it's read: how long everything after this takes depends on how much is in it.
+            if resource.data()?.len() > before.data()?.len() {
+                return Err(Error::new(
+                    "it's larger than the game's own state machine, and the game has no room for that",
+                ));
+            }
             let wrong = |error: &dyn fmt::Display| Error::new(of_others(error));
             let machine = StateMachine::from_bytes(resource.data()?).map_err(|error| wrong(&error))?;
             if let Some(fault) = Links::new(&machine).faults().first() {
@@ -440,8 +450,10 @@ fn says_what_a_script_can_do(json: &Json) -> bool {
 /// The originals that a resource is a changed copy of.
 fn made_from(made: &Made) -> Vec<usize> {
     match made {
-        Made::Copy { of } | Made::Fields { of, .. } | Made::Texts { of, .. } => vec![*of],
+        Made::Copy { of } | Made::Fields { of, .. } | Made::Texts { of, .. } | Made::Moved { of, .. } => vec![*of],
         Made::Bytes { .. } => made.sources(),
+        // It's no copy of anything.
+        Made::Model { .. } => Vec::new(),
     }
 }
 
@@ -514,7 +526,7 @@ impl Pack {
     /// The bytes of its own that it makes something from.
     fn own(&self, made: &Made) -> Result<Bytes> {
         match made {
-            Made::Bytes { block: Some(block), .. } => self.block(*block),
+            Made::Bytes { block: Some(block), .. } | Made::Model { block, .. } => self.own_bytes(*block),
             _ => Ok(Bytes::new()),
         }
     }

@@ -17,7 +17,6 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
-use zenith_pack::Game;
 
 use crate::disk::{Disk, Look, Seen, in_letters, pour, time_of};
 use crate::record::{Listed, Lowest, State, is_a_name, is_a_sum};
@@ -163,6 +162,11 @@ impl Installer {
     /// Puts a layer below all packs, in the place of the one that was there. The packs are put in anew, as far as they
     /// fit. `bring` is only called if nothing is in the way.
     pub fn lay_lowest(&mut self, layer: &Layer, bring: Bring, tell: Tell) -> Result<Done> {
+        if self.place.is_own() {
+            return Err(Error::new(
+                "This only goes into a copy that \"Zenith with friends\" made. Nothing was changed.",
+            ));
+        }
         if let Some(why) = layer.problem() {
             return Err(Error::new(format!("This can't go in: {why}.")));
         }
@@ -172,7 +176,7 @@ impl Installer {
             let notes = vec![format!("{} is in already.", called(&layer.title))];
             return Ok(Done { notes, ..Done::default() });
         }
-        let base = Game::open(&self.place.base())?;
+        let base = self.unchanged()?;
         let there = base.version().number().unwrap_or("one that doesn't say its number");
         if there != layer.game {
             return Err(Error::new(format!(

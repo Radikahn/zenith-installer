@@ -10,10 +10,10 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::env;
-use std::ffi::{OsString, c_void};
+use std::ffi::{OsStr, OsString, c_void};
 use std::iter::once;
 use std::mem;
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -28,7 +28,9 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{COLOR_BTNFACE, CreateFontIndirectW, DeleteObject, HFONT};
 use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree};
 use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE};
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::LibraryLoader::{
+    GetModuleHandleW, LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
+};
 use windows_sys::Win32::System::SystemServices::{SS_NOPREFIX, SS_PATHELLIPSIS};
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR,
@@ -46,17 +48,21 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::Shell::{
     BIF_NEWDIALOGSTYLE, BIF_NONEWFOLDERBUTTON, BIF_RETURNONLYFSDIRS, BROWSEINFOW, DragAcceptFiles, DragFinish,
-    DragQueryFileW, HDROP, SHBrowseForFolderW, SHGetPathFromIDListEx,
+    DragQueryFileW, HDROP, IsUserAnAdmin, SEE_MASK_NOASYNC, SHBrowseForFolderW, SHELLEXECUTEINFOW,
+    SHGetPathFromIDListEx, ShellExecuteExW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use zenith_install::Place;
+use zenith_find::RESTORE;
 
 use crate::Program;
-use crate::screen::{Ask, Said, Screen, last_place, remember, work};
+use crate::line::{Start, quoted};
+use crate::screen::{Around, Ask, Said, Screen, last_place, remember, work};
 
 /// The other thread has said something.
 const SAID: u32 = WM_APP + 1;
+/// Comes with [`WM_DROPFILES`] if the files are from a program with fewer rights. Windows has no name for it.
+const DROPPED_DATA: u32 = 0x49;
 
 /// The parts of the window. The numbers are ours, but for the one of "Install": the Enter key means 1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -70,6 +76,7 @@ enum Part {
     Mods,
     TakeOut,
     PutBack,
+    Restore,
     DropSays,
     Files,
     Details,
@@ -80,8 +87,8 @@ enum Part {
 }
 
 /// In the order in which the Tab key goes through them: the kind, the text, the style.
-const PARTS: [(Part, &str, &str, u32); 15] = [
-    (Part::FolderSays, "STATIC", "Your copy of the game", 0),
+const PARTS: [(Part, &str, &str, u32); 16] = [
+    (Part::FolderSays, "STATIC", "Your game", 0),
     // No `&` means anything in what others wrote.
     (Part::Folder, "STATIC", "", SS_NOPREFIX | SS_PATHELLIPSIS),
     (Part::Change, "BUTTON", "Change…", WS_TABSTOP),
@@ -89,7 +96,8 @@ const PARTS: [(Part, &str, &str, u32); 15] = [
     (Part::Mods, "SysListView32", "", WS_TABSTOP | WS_BORDER | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS),
     (Part::TakeOut, "BUTTON", "Take out", WS_TABSTOP),
     (Part::PutBack, "BUTTON", "Put them in again", WS_TABSTOP),
-    (Part::DropSays, "STATIC", "Drop mods anywhere in this window, or", SS_NOPREFIX),
+    (Part::Restore, "BUTTON", RESTORE, WS_TABSTOP),
+    (Part::DropSays, "STATIC", "", SS_NOPREFIX),
     (Part::Files, "BUTTON", "Choose files…", WS_TABSTOP),
     (Part::Details, "EDIT", "", WS_TABSTOP | WS_BORDER | WS_VSCROLL | (ES_MULTILINE | ES_READONLY) as u32),
     (Part::Clear, "BUTTON", "Clear", WS_TABSTOP),
@@ -108,6 +116,7 @@ thread_local! {
 
 struct Window {
     this: HWND,
+    title: &'static str,
     parts: HashMap<Part, HWND>,
     font: HFONT,
     screen: Screen,
@@ -131,13 +140,19 @@ pub fn use_console() {
     }
 }
 
-pub fn run(program: &'static Program, files: Vec<PathBuf>) -> ExitCode {
-    let place = Place::found(
-        env::current_exe().ok().as_deref(),
-        env::var_os("USERPROFILE").map(PathBuf::from).as_deref(),
-        env::var_os("LOCALAPPDATA").and_then(|local| last_place(local.as_ref())).as_deref(),
-    );
-    let Some((this, worker)) = open(program, place, files) else { return ExitCode::FAILURE };
+/// As administrator this program writes nowhere but in the game's folder.
+fn is_admin() -> bool {
+    // SAFETY: it only asks.
+    unsafe { IsUserAnAdmin() != 0 }
+}
+
+pub fn run(program: &'static Program, start: Start) -> ExitCode {
+    if is_admin() {
+        // Whoever can write into the folder where this program lies can't bring it a library that way.
+        // SAFETY: it only takes a number.
+        unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
+    }
+    let Some((this, worker)) = open(program, start) else { return ExitCode::FAILURE };
     // SAFETY: `message` is ours and lives as long as the loop. `this` was made by this thread.
     unsafe {
         let mut message: MSG = mem::zeroed();
@@ -155,7 +170,7 @@ pub fn run(program: &'static Program, files: Vec<PathBuf>) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn open(program: &'static Program, place: Option<Place>, files: Vec<PathBuf>) -> Option<(HWND, JoinHandle<()>)> {
+fn open(program: &'static Program, start: Start) -> Option<(HWND, JoinHandle<()>)> {
     let class = wide("Zenith.Installer");
     // SAFETY: every pointer goes to something here that lives until the call is over, and Windows copies what it needs.
     // `answer` has the shape that Windows asks for.
@@ -199,9 +214,10 @@ fn open(program: &'static Program, place: Option<Place>, files: Vec<PathBuf>) ->
     let worker = start_worker(program, this, to_do, say, Arc::clone(&stop));
     let mut window = Window {
         this,
+        title: program.title,
         parts: HashMap::new(),
         font: null_mut(),
-        screen: Screen::new(place),
+        screen: Screen::new(None),
         asks,
         said,
         stop,
@@ -210,7 +226,19 @@ fn open(program: &'static Program, place: Option<Place>, files: Vec<PathBuf>) ->
         listed: Vec::new(),
     };
     window.make_parts();
-    let ask = window.screen.start(files);
+    window.screen.is_admin = is_admin();
+    let Start { into, files } = start;
+    let ask = if let Some(folder) = into {
+        window.screen.go_on_with(&folder, files)
+    } else {
+        let around = Around {
+            program: env::current_exe().ok(),
+            home: env::var_os("USERPROFILE").map(PathBuf::from),
+            last: env::var_os("LOCALAPPDATA").and_then(|local| last_place(local.as_ref())),
+            stores: None,
+        };
+        window.screen.find(around, files)
+    };
     window.go(ask);
     WINDOW.with(|place| *place.borrow_mut() = Some(window));
     let (width, height) = first_size(this);
@@ -286,6 +314,7 @@ unsafe extern "system" fn answer(this: HWND, message: u32, first: WPARAM, second
                 // SAFETY: it's our window, and nothing is borrowed now.
                 unsafe { DestroyWindow(this) };
             } else {
+                ask_for_rights(this);
                 keep_the_keyboard(this);
             }
         }
@@ -359,10 +388,7 @@ fn click(number: u16) {
         // Nothing is borrowed while the dialog is open: messages for the window still come.
         if let Some(folder) = ask_for_folder(this) {
             act(|screen| screen.choose(&folder));
-            let place = with(|window| window.screen.place().cloned()).flatten();
-            if let (Some(place), Some(local)) = (place, env::var_os("LOCALAPPDATA")) {
-                remember(local.as_ref(), &place);
-            }
+            remember_the_place();
         }
     } else if is(Part::Files) {
         let Some(this) = with(|window| window.this) else { return };
@@ -376,8 +402,19 @@ fn click(number: u16) {
         }
     } else if is(Part::PutBack) {
         act(Screen::put_back);
+    } else if is(Part::Restore) {
+        if asks(|screen| screen.before_restore(), MB_YESNO | MB_ICONQUESTION) {
+            act(Screen::restore);
+        }
     } else if is(Part::Install) {
-        act(Screen::install);
+        let is_first = with(|window| window.screen.before_install().is_some()) == Some(true);
+        if is_first && !asks(|screen| screen.before_install(), MB_OKCANCEL | MB_ICONINFORMATION) {
+            return;
+        }
+        act(|screen| {
+            screen.is_fine();
+            screen.install()
+        });
     } else if is(Part::Clear) {
         act(|screen| {
             screen.clear();
@@ -385,6 +422,59 @@ fn click(number: u16) {
         });
     } else if is(Part::Stop) {
         with(Window::stop_work);
+    }
+}
+
+fn remember_the_place() {
+    let place = with(|window| window.screen.place().cloned()).flatten();
+    if let (Some(place), Some(local), false) = (place, env::var_os("LOCALAPPDATA"), is_admin()) {
+        remember(local.as_ref(), &place);
+    }
+}
+
+/// Whether somebody says yes to it. No if there's nothing to ask.
+fn asks(what: impl FnOnce(&Screen) -> Option<String>, style: MESSAGEBOX_STYLE) -> bool {
+    let Some((this, title, Some(says))) = with(|window| (window.this, window.title, what(&window.screen))) else {
+        return false;
+    };
+    confirm(this, title, &says, style)
+}
+
+/// Nothing may be borrowed while it's open: messages for the window still come.
+fn confirm(owner: HWND, title: &str, says: &str, style: MESSAGEBOX_STYLE) -> bool {
+    // SAFETY: both texts live until the call is over.
+    let answer = unsafe { MessageBoxW(owner, wide(says).as_ptr(), wide(title).as_ptr(), style) };
+    answer == IDOK || answer == IDYES
+}
+
+/// If it turned out that only an administrator may do it, and somebody wants that, this program starts itself once more
+/// and goes. What it needs to know comes with it, and in no file.
+fn ask_for_rights(this: HWND) {
+    let Some((title, Some(rights))) = with(|window| (window.title, window.screen.asks_for_rights())) else { return };
+    let Ok(program) = env::current_exe() else { return };
+    if !confirm(this, title, &rights.says, MB_YESNO | MB_ICONQUESTION) {
+        return;
+    }
+    remember_the_place();
+    let path = |text: &OsStr| -> Vec<u16> { text.encode_wide().chain(once(0)).collect() };
+    let (verb, program, words) = (wide("runas"), path(program.as_os_str()), path(&quoted(&rights.words)));
+    // SAFETY: all texts live until the call is over, and it's over before this goes on: that's what the mask says.
+    let is_started = unsafe {
+        ShellExecuteExW(&mut SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOASYNC,
+            hwnd: this,
+            lpVerb: verb.as_ptr(),
+            lpFile: program.as_ptr(),
+            lpParameters: words.as_ptr(),
+            nShow: SW_SHOWNORMAL,
+            ..mem::zeroed()
+        })
+    };
+    // Whoever says no to Windows then is still here, with everything as it was.
+    if is_started != 0 {
+        // SAFETY: it's our window, and nothing is borrowed now.
+        unsafe { DestroyWindow(this) };
     }
 }
 
@@ -419,6 +509,15 @@ impl Window {
             self.tell(Part::Mods, LVM_INSERTCOLUMNW, number, &raw const column as isize);
         }
         self.tell(Part::Bar, PBM_SETRANGE32, 0, 1000);
+        if is_admin() {
+            // Windows keeps what comes from programs with fewer rights away, and the Explorer is one. This may not be enough
+            // for it, so the window doesn't promise it. A list of files does no harm: nothing goes in before somebody presses
+            // a button here.
+            for message in [WM_DROPFILES, WM_COPYDATA, DROPPED_DATA] {
+                // SAFETY: our window, and numbers. Nobody asks what it was before.
+                unsafe { ChangeWindowMessageFilterEx(self.this, message, MSGFLT_ALLOW, null_mut()) };
+            }
+        }
         self.take_font();
     }
 
@@ -487,7 +586,8 @@ impl Window {
         place(Part::ModsSays, edge, width, line, line);
         place(Part::Mods, edge, width, list, list + gap);
         place(Part::TakeOut, edge, small, button, 0);
-        place(Part::PutBack, edge + small + gap, by(150), button, button + gap);
+        place(Part::PutBack, edge + small + gap, by(140), button, 0);
+        place(Part::Restore, right - by(150), by(150), button, button + gap);
         place(Part::DropSays, edge, width - small - gap, line, 0);
         place(Part::Files, right - small, small, button, button + gap);
         place(Part::Details, edge, width, field, field + gap);
@@ -521,7 +621,8 @@ impl Window {
         while let Ok(said) = self.said.try_recv() {
             self.screen.hear(said);
         }
-        self.refresh();
+        let ask = if self.is_closing { None } else { self.screen.go_on() };
+        self.go(ask);
         self.is_closing && !self.screen.is_busy()
     }
 
@@ -539,6 +640,7 @@ impl Window {
         self.fill_list();
         for (part, text) in [
             (Part::Folder, self.screen.folder()),
+            (Part::DropSays, self.screen.files_say().to_owned()),
             (Part::Details, self.screen.details()),
             (Part::Install, self.screen.install_says()),
             (Part::Status, self.screen.status.clone()),
@@ -555,6 +657,7 @@ impl Window {
             (Part::Change, true, !is_busy),
             (Part::TakeOut, true, can_take_out),
             (Part::PutBack, self.screen.can_put_back(), true),
+            (Part::Restore, self.screen.has_restore(), self.screen.can_restore()),
             (Part::Files, true, !is_busy),
             (Part::Clear, self.screen.can_clear(), true),
             (Part::Install, !is_busy, self.screen.can_install()),
@@ -650,7 +753,8 @@ fn files_in(dropped: HDROP) -> Vec<PathBuf> {
 }
 
 fn ask_for_folder(owner: HWND) -> Option<PathBuf> {
-    let says = wide("Choose the folder that \"Zenith with friends\" made. \"Base\" and \"Game\" are in it.");
+    let says =
+        wide("Choose the folder with your game: NFS13.exe is in it. Or the one that \"Zenith with friends\" made.");
     let mut path = vec![0; 32_768];
     // SAFETY: what's pointed to lives until each call is over, and `path` is as long as we say. Whoever asks has to free
     // what the first one gives, and nobody uses it afterwards.

@@ -1,4 +1,5 @@
-//! Puts mods into the copy of the game that "Zenith with friends" made, and takes them out again.
+//! Puts mods into somebody's game, and takes them out again: into their own, or into the copy that "Zenith with friends"
+//! made.
 //!
 //! All of the work is in `zenith-install`. This is what somebody starts, and what "Zenith with friends" starts itself
 //! before and after it builds anew.
@@ -63,13 +64,12 @@ impl Program {
     }
 }
 
-/// Files alone, or nothing, open the window: that's a click, or something that was dropped on the program. Anything with
-/// `--` is for the command line.
+/// What opens the window is in [`Start`](line::Start). Everything else is for the command line.
 pub fn run(program: &'static Program, given: Vec<OsString>) -> ExitCode {
     #[cfg(windows)]
     {
-        if !given.iter().any(|word| word.to_string_lossy().starts_with("--")) {
-            return window::run(program, given.into_iter().map(Into::into).collect());
+        if let Some(start) = line::Start::read(&given) {
+            return window::run(program, start);
         }
         window::use_console();
     }

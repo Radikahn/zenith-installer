@@ -6,13 +6,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use zenith_find::Version;
+use zenith_find::{Version, has_added_mods};
 use zenith_formats::genesys::{Struct, Types};
 use zenith_formats::sold::{self, Lead, Look, Refusal, Separate};
 use zenith_formats::vehicles::VehicleList;
 use zenith_formats::{Directory, Entry, ErrorKind, Resource, ResourceId, ResourceType};
 
-use crate::{Error, IMPORT, Result};
+use crate::{Error, IMPORT, Layout, Result};
 
 const BUNDLE: &str = "bndl";
 /// The game's folders go three deep.
@@ -20,6 +20,9 @@ const DEEPEST: usize = 8;
 /// What the toolkit leaves in a game that it put mods into, and what our library needs there.
 const TRACES_OF_MODS: [&str; 2] = [".mw12", "zenith"];
 const CAR_LIST: &str = "VEHICLES/VEHICLELIST.BNDL";
+/// Where a material has its shader, and a shader how it wants the corners. It's so in all of the game.
+const SHADER_AT: u32 = 8;
+const DESCRIPTOR_AT: u32 = 156;
 
 /// A folder with the game. Files are found whatever capitals they have, as on Windows, and go by the names that they
 /// have there.
@@ -37,6 +40,8 @@ pub struct Game {
     numbers: OnceCell<HashMap<u32, Vec<ResourceId>>>,
     separate: OnceCell<Separate>,
     known: RefCell<HashMap<Lead, bool>>,
+    /// See [`without_added_mods`](Self::without_added_mods).
+    has_no_added: bool,
     /// Whether something in it couldn't be read, since [`was_unreadable`](Self::was_unreadable) was asked last.
     unreadable: Cell<bool>,
 }
@@ -72,6 +77,7 @@ impl Game {
             numbers: OnceCell::new(),
             separate: OnceCell::new(),
             known: RefCell::default(),
+            has_no_added: false,
             unreadable: Cell::default(),
         })
     }
@@ -108,7 +114,15 @@ impl Game {
 
     /// Whether somebody has put mods into it already.
     pub fn has_mods(&self) -> bool {
-        TRACES_OF_MODS.iter().any(|name| self.root.join(name).exists())
+        let is_added = !self.has_no_added && has_added_mods(&self.root);
+        is_added || TRACES_OF_MODS.iter().any(|name| self.root.join(name).exists())
+    }
+
+    /// For the installer, which has [put](Self::put) all originals in the place of the files that its mods changed. So
+    /// those aren't why a pack doesn't fit.
+    #[must_use]
+    pub fn without_added_mods(self) -> Self {
+        Self { has_no_added: true, ..self }
     }
 
     /// The bundle with this path, as the game spells it.
@@ -184,6 +198,73 @@ impl Game {
         };
         let read = self.directory(path)?.read_resource(self.file(path), entry);
         Ok(Some((path, read.map_err(Error::of_the_game)?)))
+    }
+
+    /// How the corners of what has this material are stored. The material is one of the file at this path, its shader can
+    /// be anywhere, and that one points at what it reads.
+    pub fn layout(&self, path: &str, material: ResourceId) -> Result<Layout> {
+        let unknown = || Error::of_the_game(Error::new(format!("nobody knows how what has {material} is stored")));
+        let path = self.spelled(path).ok_or_else(unknown)?;
+        let directory = self.directory(path)?;
+        let is_it = |entry: &&Entry| (entry.id, entry.kind) == (material, ResourceType::MATERIAL);
+        let entry = directory.entries().iter().find(is_it).ok_or_else(unknown)?;
+        let material = directory.read_resource(self.file(path), entry).map_err(Error::of_the_game)?;
+        let layout = self.layout_of(&material, |_, _| vec![])?;
+        layout.ok_or_else(unknown)
+    }
+
+    /// The same for a material that's there already, or that's to come. A shader is in several files, and `also` gives
+    /// those with this ID that aren't there yet. `None` if they don't all want the same, if it doesn't lead to exactly one
+    /// shader and that one to exactly one layout, at the places where the game looks for them, or if nobody can read that
+    /// one. **Most can't be read:** 95 of the 150 that the game has are for the world, its effects and the screens, and
+    /// store a corner in ways that no car knows. That's no fault of the game or of a pack.
+    pub(crate) fn layout_of<'a>(
+        &self,
+        material: &Resource,
+        also: impl Fn(ResourceId, ResourceType) -> Vec<&'a Resource>,
+    ) -> Result<Option<Layout>> {
+        let mut from = vec![material.clone()];
+        for (kind, at) in [(ResourceType::SHADER, SHADER_AT), (ResourceType::VERTEX_DESCRIPTOR, DESCRIPTOR_AT)] {
+            let mut next = Vec::new();
+            for one in &from {
+                let mut leads = Vec::new();
+                for import in one.imports().map_err(Error::of_the_game)? {
+                    let mut found = self.of_kind(import.id, kind)?;
+                    found.extend(also(import.id, kind).into_iter().cloned());
+                    if !found.is_empty() {
+                        leads.push((import.offset, found));
+                    }
+                }
+                match &mut leads[..] {
+                    [(offset, found)] if *offset == at => next.append(found),
+                    _ => return Ok(None),
+                }
+            }
+            from = next;
+        }
+        let layouts = from.iter().map(|one| Layout::read(one).ok()).collect::<Option<Vec<_>>>();
+        Ok(layouts.filter(|all| all.iter().all(|one| *one == all[0])).map(|mut all| all.swap_remove(0)))
+    }
+
+    /// Whether the game has a resource with this ID that's of this kind.
+    pub(crate) fn has(&self, id: ResourceId, kind: ResourceType) -> Result<bool> {
+        Ok(self.everywhere()?.get(&id).is_some_and(|places| places.iter().any(|(_, entry)| entry.kind == kind)))
+    }
+
+    /// The bundles that have a resource, the stream that it's in there, and what it is.
+    pub(crate) fn places(&self, id: ResourceId) -> Result<impl Iterator<Item = (&str, u8, ResourceType)>> {
+        let places = self.everywhere()?.get(&id).map_or(&[][..], Vec::as_slice);
+        Ok(places.iter().map(|(path, entry)| (path.as_str(), entry.stream, entry.kind)))
+    }
+
+    /// Every copy that the game has of a resource, if it's of this kind.
+    fn of_kind(&self, id: ResourceId, kind: ResourceType) -> Result<Vec<Resource>> {
+        let places = self.everywhere()?.get(&id).map_or(&[][..], Vec::as_slice);
+        let places = places.iter().filter(|(_, entry)| entry.kind == kind);
+        let read = |(path, entry): &(String, Entry)| {
+            self.directory(path)?.read_resource(self.file(path), entry).map_err(Error::of_the_game)
+        };
+        places.map(read).collect()
     }
 
     // ---- what's sold separately -----------------------------------------------------------------

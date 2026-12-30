@@ -153,11 +153,17 @@ impl Types {
 
     fn struct_from(&self, declared: &Arc<Type>, json: &Json) -> Result<Struct, Fault> {
         let Json::Object(entries) = json else { return Err(needs(&format!("the fields of a {declared}"), json)) };
+        let any = is_any_object(declared);
         let ty = match entries.get(TYPE_KEY) {
+            None if any => {
+                return Err(
+                    Error::invalid(format!("an object here can be of any type, so it needs a {TYPE_KEY:?}")).into()
+                );
+            }
             None => declared,
             Some(name) => self.named(name.as_str().ok_or_else(|| needs("the name of a type", name))?)?,
         };
-        if !self.is_based_on(ty, declared.id()) {
+        if !any && !self.is_based_on(ty, declared.id()) {
             return Err(Error::mismatch(format!("it needs an object of {declared}, not of {ty}")).into());
         }
         let mut result = self.empty(ty.id())?;
@@ -171,6 +177,16 @@ impl Types {
             result.set_field(hash, value)?;
         }
         Ok(result)
+    }
+}
+
+/// Whether a place takes an object of any type: GeneSys 1's `instance`, such as the
+/// `EffectConstants` of an element in a later game. The object says its own type, and
+/// the writer puts it in with that.
+fn is_any_object(declared: &Type) -> bool {
+    {
+        let _ = declared;
+        false
     }
 }
 

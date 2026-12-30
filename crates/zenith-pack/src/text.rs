@@ -16,7 +16,7 @@ const OF_OTHERS: usize = 200;
 ///
 /// Signs that join two letters or choose the look of one are how Persian, Japanese and emoji are written, so they may
 /// be there: one of each kind behind a letter that can have it. Text could be hidden in a row of them.
-pub(crate) fn hidden_in(text: &str, has_lines: bool) -> Option<(usize, char)> {
+pub fn hidden_in(text: &str, has_lines: bool) -> Option<(usize, char)> {
     let mut before = Before::Nothing;
     for (at, letter) in text.char_indices() {
         let is_fine = match letter {

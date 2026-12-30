@@ -37,6 +37,8 @@ pub struct Sizes {
     pub cars: Pool,
     /// The pool `OWGraphics`: the city's files.
     pub city: Pool,
+    /// The pool `Sound UI`: the sounds of the interface, of the messages while driving and of the films before events.
+    pub sounds: Pool,
     /// The pool of the traffic's files. `None` where nobody has read it yet.
     pub traffic: Option<Pool>,
 }
@@ -92,6 +94,7 @@ const V1_0_0_0: Sizes = Sizes {
     interface: places(2_500, 2_730),
     cars: places(2_500, 5_461),
     city: places(6_612, 10_922),
+    sounds: Pool { places: room(682, 682), bytes: Some(room(4_477_952, 6_050_816)) },
     traffic: None,
 };
 
@@ -105,6 +108,7 @@ const V1_5_0_0: Sizes = Sizes {
     found_cars: FoundCars::InFiveGroups(60),
     data: Pool { places: room(1_100, 1_365), bytes: Some(room(3_397_632, 3_921_920)) },
     interface: pool(room(2_560, 2_730), 3_196_928),
+    sounds: Pool { places: room(682, 682), bytes: Some(room(4_441_088, 6_013_952)) },
     traffic: Some(pool(room(172, 172), 3_470_848)),
     ..V1_0_0_0
 };

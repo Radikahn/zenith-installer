@@ -117,7 +117,7 @@ fn files_wait_until_the_folder_is_chosen() {
     assert!(screen.details().contains("First choose"));
     let elsewhere = tempfile::tempdir().unwrap();
     assert!(screen.choose(elsewhere.path()).is_none());
-    assert!(screen.details().contains("no copy from"), "{}", screen.details());
+    assert!(screen.details().contains("There's no game in"), "{}", screen.details());
     assert!(screen.place().is_none());
     // The one that they know from playing is fine too.
     let ask = screen.choose(&copy.root().join("Game"));

@@ -1,10 +1,9 @@
 //! What no pack may do to a game, whoever made it: sell what's sold separately, or bring a program.
 
 use std::fs;
+use std::time::{Duration, Instant};
 
 mod made_up;
-#[path = "../../zenith-formats/tests/common/states.rs"]
-mod states;
 
 use made_up::*;
 use serde_json::{Value as Json, json};
@@ -182,12 +181,16 @@ fn only_states_that_ask_stay() {
     let mut machine = states::made_up();
     machine.state_mut(states::ITEMS).unwrap().behaviour = ask.id();
     machine.behaviours.push(ask);
+    // Nothing leads there, so whoever needs room takes it from here.
+    let spare = |length| vec![states::parameter("TEXT", &"x".repeat(length))];
+    machine.state_mut(states::TITLE).unwrap().parameters = spare(400);
     let of = |machine: &StateMachine| Resource::new(STATES, Kind::HSM_DATA, machine.to_bytes().unwrap());
     let player = player();
     player.put(TWO, &bundle([of(&machine)]));
     // By hand, because `set_exit` wouldn't lead through an entry that isn't there.
     let leads = |network, state, exit: &str, to| {
         let mut changed = machine.clone();
+        changed.state_mut(states::TITLE).unwrap().parameters = spare(1);
         let inside =
             changed.state_mut(network).unwrap().inside.iter_mut().find(|inside| inside.state == state).unwrap();
         inside.exits.iter_mut().find(|one| one.name == states::name(exit)).unwrap().way = to;
@@ -201,6 +204,25 @@ fn only_states_that_ask_stay() {
     let nowhere = Target { state: states::DRIVING, entry: states::name("RESUME") };
     let said = player.refuses(&leads(states::GAME, states::MENU, "QUIT", Way::Into(vec![nowhere])));
     assert!(said.contains("through RESUME, which it doesn't have"), "{said}");
+}
+
+/// The game has no room for a larger one, and how long the work takes depends on how much is in it. So it isn't read.
+#[test]
+fn a_state_machine_that_is_larger_than_the_games() {
+    let player = player();
+    let long = |letters| {
+        let mut machine = the_states();
+        machine.state_mut(states::MENU).unwrap().label = "x".repeat(letters);
+        machine.to_bytes().unwrap()
+    };
+    let is = the_states().to_bytes().unwrap().len();
+    for data in [long(is), vec![4; is + 1], vec![0; 64 << 20]] {
+        let pack = read(bytes(&player, TWO, STATES, Kind::HSM_DATA, data.len()), &[&data]);
+        let started = Instant::now();
+        let said = player.refuses(&pack);
+        assert!(said.contains("larger than the game's own state machine"), "{said}");
+        assert!(started.elapsed() < Duration::from_secs(10), "{} bytes took {:?}", data.len(), started.elapsed());
+    }
 }
 
 /// The game's own, or empty.

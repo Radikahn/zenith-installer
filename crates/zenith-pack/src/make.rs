@@ -12,7 +12,8 @@ use zenith_formats::texts::Texts;
 use zenith_formats::{Import, Resource, ResourceId, ResourceType};
 
 use crate::file::{LONGEST_PATH, MOST_IN_BLOCK};
-use crate::form::{Made, Part, Piece, Place, Step, TextStep, Within};
+use crate::form::{Made, Part, Piece, Pieces, Place, Step, TextStep, Within};
+use crate::model::{Layout, moved};
 use crate::text::quoted;
 use crate::{Error, Result, plain_widget};
 
@@ -21,7 +22,7 @@ use crate::{Error, Result, plain_widget};
 pub const IMPORT: usize = 16;
 const HANDLE: u32 = 0x8000_0000;
 /// The game has room for so many bones, so a corner of a model that names another names none.
-const BONES: u8 = 48;
+pub(crate) const BONES: u8 = 48;
 /// So many values may come into one object. The game's largest have some thousands.
 const MOST_VALUES: usize = 4_000_000;
 /// Values inside each other, a list and its element counting as two. Whoever reads an object stops at 60 structs, but
@@ -84,6 +85,8 @@ pub(crate) struct Source<'a> {
     pub originals: &'a [Resource],
     /// The types to read these originals with.
     pub types: &'a dyn Fn(&[usize]) -> Result<Types>,
+    /// How the corners of a part of the original with this number are stored, by its material.
+    pub layout: &'a dyn Fn(usize, ResourceId) -> Result<Layout>,
 }
 
 /// Makes all of them, and stops as soon as it's more than `most` bytes. How much some of them will be is only known when
@@ -106,9 +109,11 @@ pub(crate) fn make_all(all: &[Made], source: &Source, most: u64) -> Result<Vec<R
 
 impl Made {
     /// Makes this one alone. `originals` stand for those of the list, `block` for its own bytes, and `types` for those
-    /// of the files that the originals are in. For whoever makes a pack, to see what a way gives.
+    /// of the files that the originals are in. For whoever makes a pack, to see what a way gives. What moved needs the
+    /// game: see [`moved`].
     pub fn alone(&self, originals: &[Resource], block: &Bytes, types: &Types) -> Result<Resource> {
-        make(self, &Source { block: &|_| Ok(block.clone()), originals, types: &|_| Ok(types.clone()) })
+        let layout = |_, _| Err(Error::new("without the game nobody knows how a model is stored"));
+        make(self, &Source { block: &|_| Ok(block.clone()), originals, types: &|_| Ok(types.clone()), layout: &layout })
     }
 }
 
@@ -160,16 +165,21 @@ fn make(made: &Made, source: &Source) -> Result<Resource> {
             resource.set_data(texts.to_bytes()?)?;
             Ok(resource)
         }
-        Made::Bytes { kind, block, data, imports, graphics } => {
+        Made::Bytes { .. } | Made::Model { .. } => {
+            let Pieces { kind, block, data, imports, graphics } = made.pieces().expect("both have them");
             let mut ours = block.map(source.block).transpose()?.unwrap_or_default();
             let mut put_together = |pieces: &[Piece]| pieces_of(pieces, source.originals, &mut ours);
             let parts =
                 Parts { data: put_together(data)?, imports: put_together(imports)?, graphics: put_together(graphics)? };
             points_within(&parts)?;
-            if *kind == ResourceType::RENDERABLE {
+            // One of the maker's own is read whole, when it's known where it goes: see `cars`.
+            if kind == ResourceType::RENDERABLE && matches!(made, Made::Bytes { .. }) {
                 keeps_its_shape(&parts, made, source.originals)?;
             }
-            parts.into_resource(ResourceId(0), *kind)
+            parts.into_resource(ResourceId(0), kind)
+        }
+        Made::Moved { of, meshes, by } => {
+            moved(&source.originals[*of], meshes, *by, |material| (source.layout)(*of, material))
         }
     }
 }
@@ -188,9 +198,9 @@ fn points_within(parts: &Parts) -> Result<()> {
     }
 }
 
-/// Nobody makes a model for a pack, and nothing here can read one. A `look` hangs another material on one of the game's,
-/// which is in the table of imports and nowhere else. The table keeps its lines and their places: only which resource
-/// each names is another.
+/// A model among the bytes of a [`Piece`] is one of the game's: a pack's own come as [`Made::Model`]. A `look` hangs
+/// another material on one of the game's, which is in the table of imports and nowhere else. The table keeps its lines and
+/// their places: only which resource each names is another.
 ///
 /// Zenith also makes 0 of each bone that no car has, in every car that it writes, because some graphics drivers don't
 /// always draw such a corner. So a [`Piece::Changed`] may do that, and nothing else. Nothing here knows where in a model
@@ -434,7 +444,8 @@ mod tests {
         let mut object = types.empty(LIST).unwrap();
         let mut original = Resource::new(ResourceId(1), ResourceType::GENESYS_OBJECT, "");
         types.write(&object, &mut original)?;
-        let source = Source { block: &|_| panic!(), originals: &[original], types: &|_| panic!() };
+        let source =
+            Source { block: &|_| panic!(), originals: &[original], types: &|_| panic!(), layout: &|_, _| panic!() };
         Changing::new(&source, &types, left).apply(steps, &mut object)?;
         Ok(object)
     }
@@ -442,7 +453,8 @@ mod tests {
     #[test]
     fn it_stops_when_all_together_is_too_much() {
         let original = Resource::new(ResourceId(1), ResourceType::TEXTURE, vec![1; 60]).with_graphics(vec![2; 40]);
-        let source = Source { block: &|_| panic!(), originals: &[original], types: &|_| panic!() };
+        let source =
+            Source { block: &|_| panic!(), originals: &[original], types: &|_| panic!(), layout: &|_, _| panic!() };
         let all = vec![Made::Copy { of: 0 }; 3];
         assert_eq!(make_all(&all, &source, 300).unwrap().len(), 3);
         let error = make_all(&all, &source, 299).unwrap_err().to_string();

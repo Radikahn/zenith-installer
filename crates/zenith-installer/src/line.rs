@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use serde_json::{Value as Json, json};
-use zenith_install::{Done, Error, Installer, Listed, Now, Place, State};
+use zenith_install::{Done, Error, Installer, Listed, Looked, Now, Place, Restored, State};
 
 use crate::{Dropped, Program};
 
@@ -19,8 +19,10 @@ zenith-installer --into FOLDER --list                says which are in
 zenith-installer --into FOLDER --take-out SUM        takes one out
 zenith-installer --into FOLDER --make-way            takes all out, and remembers them
 zenith-installer --into FOLDER --put-back            puts them in again
+zenith-installer --into FOLDER --restore             takes all out and brings the original game back
 
-FOLDER is the one that \"Zenith with friends\" made, with \"Base\" and \"Game\" in it.";
+FOLDER is your own game, with NFS13.exe in it, or the one that \"Zenith with friends\" made. --restore is only for your
+own game.";
 
 /// What somebody asked for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,6 +32,7 @@ pub enum Asked {
     TakeOut(String),
     MakeWay,
     PutBack,
+    Restore,
 }
 
 /// The folder and what to do there. The error is what's wrong with the line.
@@ -48,6 +51,7 @@ pub fn read(given: Vec<OsString>) -> Result<(PathBuf, Asked), String> {
             Some("--take-out") => Asked::TakeOut(next("the sum")?.to_string_lossy().into_owned()),
             Some("--make-way") => Asked::MakeWay,
             Some("--put-back") => Asked::PutBack,
+            Some("--restore") => Asked::Restore,
             Some(other) if other.starts_with("--") => return Err(format!("nothing here is called {other}")),
             _ => {
                 files.push(PathBuf::from(word));
@@ -66,6 +70,64 @@ pub fn read(given: Vec<OsString>) -> Result<(PathBuf, Asked), String> {
         Some(_) => Err("files only go with --no-window".to_owned()),
         None => Err("it doesn't say what to do".to_owned()),
     }
+}
+
+/// Longer lines get lost on their way to a program that Windows starts as administrator.
+const LONGEST: usize = 2_000;
+
+/// What the window begins with.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Start {
+    /// The folder, if nobody has to look for it.
+    pub into: Option<PathBuf>,
+    /// As if they had been dropped.
+    pub files: Vec<PathBuf>,
+}
+
+impl Start {
+    /// Files alone, or nothing: that's a click, or something that was dropped on the program. Or `--window --into FOLDER`
+    /// and files, which is how this program starts itself as administrator. Nothing if it's for the command line.
+    pub fn read(given: &[OsString]) -> Option<Self> {
+        let is = |word: &OsString, name: &str| word.to_str() == Some(name);
+        let is_asked = given.iter().any(|word| is(word, "--window"));
+        let (mut start, mut given) = (Self::default(), given.iter());
+        while let Some(word) = given.next() {
+            if is_asked && is(word, "--into") {
+                start.into = Some(given.next()?.into());
+            } else if is_asked && is(word, "--window") {
+            } else if word.to_string_lossy().starts_with("--") {
+                return None;
+            } else {
+                start.files.push(word.into());
+            }
+        }
+        Some(start)
+    }
+
+    /// The other way round, with whole paths: a program that's started may be somewhere else. Nothing if it's too long.
+    pub fn words(&self) -> Option<Vec<OsString>> {
+        let whole = |path: &PathBuf| std::path::absolute(path).unwrap_or_else(|_| path.clone()).into_os_string();
+        let mut words = vec![OsString::from("--window")];
+        if let Some(into) = &self.into {
+            words.extend([OsString::from("--into"), whole(into)]);
+        }
+        words.extend(self.files.iter().map(whole));
+        (quoted(&words).to_string_lossy().encode_utf16().count() <= LONGEST).then_some(words)
+    }
+}
+
+/// Words as one line, as programs of Windows read it. Paths there have no quotation mark in them, so only a backslash
+/// before our own one needs care.
+pub fn quoted(words: &[OsString]) -> OsString {
+    let mut line = OsString::new();
+    for word in words {
+        line.push(if line.is_empty() { "\"" } else { " \"" });
+        line.push(word);
+        let last = word.to_string_lossy().chars().rev().take_while(|sign| *sign == '\\').count();
+        line.push("\\".repeat(last));
+        line.push("\"");
+    }
+    line
 }
 
 /// Reads the line, does it and says what came of it.
@@ -90,6 +152,9 @@ fn problem(error: &Error) -> Json {
     if error.is_changed() {
         answer["changed"] = true.into();
     }
+    if error.needs_rights() {
+        answer["rights"] = true.into();
+    }
     answer
 }
 
@@ -103,13 +168,22 @@ pub fn answer(program: &Program, into: &Path, asked: Asked, tell: &mut dyn FnMut
         }
         true
     };
+    let place = Place::of_any(into);
+    let is_own = place.as_ref().is_ok_and(Place::is_own);
     // Before the first time there's nothing to make way for.
-    if asked == Asked::MakeWay && !into.join("Own/added-mods").is_dir() {
+    if asked == Asked::MakeWay && !is_own && !into.join("Own/added-mods").is_dir() {
         return Ok(json!({ "out": 0 }));
     }
-    let mut copy = Installer::open(Place::of(into)?)?;
+    let place = place?;
     match asked {
-        Asked::List => Ok(listed(&copy)),
+        // Somebody's own game stays as it is if nothing is to change.
+        Asked::List if is_own => return Installer::looked(&place).map(looked),
+        Asked::Restore => return Installer::restore(&place, &mut tell).map(restored),
+        _ => {}
+    }
+    let mut copy = Installer::open(place)?;
+    match asked {
+        Asked::List | Asked::Restore => Ok(listed(&copy)),
         Asked::MakeWay => Ok(json!({ "out": copy.make_way(&mut tell)? })),
         Asked::PutBack => {
             let done = copy.put_back(&mut tell)?;
@@ -146,7 +220,32 @@ pub fn answer(program: &Program, into: &Path, asked: Asked, tell: &mut dyn FnMut
     }
 }
 
+fn restored(done: Restored) -> Json {
+    let left = done.left.iter().map(|(file, why)| json!({ "file": file, "why": why }));
+    let left: Vec<_> = left.collect();
+    let mut answer = json!({ "out": done.out, "restored": done.restored, "removed": done.removed, "left": left });
+    if !done.notes.is_empty() {
+        answer["notes"] = done.notes.into();
+    }
+    answer
+}
+
+fn looked(looked: Looked) -> Json {
+    let mut answer = in_and_waiting(&looked.packs.iter().collect::<Vec<_>>());
+    if looked.is_halfway {
+        answer["halfway"] = true.into();
+    }
+    if !looked.notes.is_empty() {
+        answer["notes"] = looked.notes.into();
+    }
+    answer
+}
+
 fn listed(copy: &Installer) -> Json {
+    in_and_waiting(&copy.lowest().into_iter().chain(copy.packs()).collect::<Vec<_>>())
+}
+
+fn in_and_waiting(packs: &[&Listed]) -> Json {
     let all = |state: State| -> Vec<Json> {
         let one = |pack: &Listed| {
             let Listed { sum, title, author, version, why, .. } = pack;
@@ -156,7 +255,7 @@ fn listed(copy: &Installer) -> Json {
             }
             said
         };
-        copy.lowest().into_iter().chain(copy.packs()).filter(|pack| pack.state == state).map(one).collect()
+        packs.iter().filter(|pack| pack.state == state).map(|pack| one(pack)).collect()
     };
     json!({ "in": all(State::In), "waiting": all(State::Waiting) })
 }
@@ -186,6 +285,7 @@ mod tests {
         let there = |asked| Ok((PathBuf::from("C:\\Zenith"), asked));
         assert_eq!(line(&["--into", "C:\\Zenith", "--make-way"]), there(Asked::MakeWay));
         assert_eq!(line(&["--put-back", "--into", "C:\\Zenith"]), there(Asked::PutBack));
+        assert_eq!(line(&["--into", "C:\\Zenith", "--restore"]), there(Asked::Restore));
         assert_eq!(line(&["--into", "C:\\Zenith", "--take-out", "ab"]), there(Asked::TakeOut("ab".into())));
         let files = vec!["a.zmod".into(), "b.zip".into()];
         assert_eq!(line(&["--into", "C:\\Zenith", "--no-window", "a.zmod", "b.zip"]), there(Asked::Install(files)));
@@ -200,6 +300,27 @@ mod tests {
         ] {
             assert!(line(wrong).is_err(), "{wrong:?}");
         }
+    }
+
+    #[test]
+    fn what_opens_the_window() {
+        let read = |words: &[&str]| Start::read(&words.iter().map(OsString::from).collect::<Vec<_>>());
+        assert_eq!(read(&[]), Some(Start::default()));
+        assert_eq!(read(&["a.zmod"]), Some(Start { into: None, files: vec!["a.zmod".into()] }));
+        for line in [&["--list"][..], &["--into", "a", "b"], &["--window", "--list"], &["--window", "--into"]] {
+            assert_eq!(read(line), None, "{line:?}");
+        }
+        let folder = std::env::temp_dir();
+        let start = Start { into: Some(folder.join("My game")), files: vec![folder.join("a mod.zmod")] };
+        assert_eq!(Start::read(&start.words().unwrap()), Some(start.clone()));
+        let many = Start { files: vec![folder.join("a mod.zmod"); 200], ..start };
+        assert_eq!(many.words(), None);
+    }
+
+    #[test]
+    fn a_line_as_windows_reads_it() {
+        let line = quoted(&["--into", r"D:\", r"C:\My games\a mod.zmod"].map(OsString::from));
+        assert_eq!(line, OsString::from(r#""--into" "D:\\" "C:\My games\a mod.zmod""#));
     }
 
     #[test]

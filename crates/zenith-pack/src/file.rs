@@ -10,8 +10,8 @@ use bytes::Bytes;
 use sha2::{Digest, Sha256};
 use zenith_formats::ResourceType;
 
-use crate::form::{About, Block, Change, FORM, List, Made, NewFile, Original, Part, Piece, Step};
-use crate::{Error, IMPORT, Result, WORD, kind, path, text};
+use crate::form::{About, Block, Change, FORM, GIVEN_OUT, List, Made, NewFile, Original, Part, Piece, Pieces, Step};
+use crate::{Error, IMPORT, NEWEST, Result, WORD, kind, path, text};
 
 /// What a pack starts with. As with a PNG, a transfer that takes it for text spoils this, and one sees it at once.
 pub const MAGIC: [u8; 8] = *b"\x89ZPK\r\n\x1a\n";
@@ -38,7 +38,7 @@ pub(crate) const LONGEST_PATH: usize = 128;
 /// A value inside the list is no deeper than serde_json reads, which is 128.
 const STREAMS: u8 = 4;
 /// What the names of all files with a car's models start with.
-const CARS: &str = "VEHICLES/VEH_";
+pub(crate) const CARS: &str = "VEHICLES/VEH_";
 /// The names that streams have in the game.
 const STREAM_NAMES: [&str; 7] = ["UI", "SOUND", "GRAPHICS", "SOUNDGLOBAL", "PHYSICS", "NAV", "GAMEDATA"];
 
@@ -53,17 +53,30 @@ pub struct Pack {
 
 impl Pack {
     pub fn read(path: impl AsRef<Path>) -> Result<Self> {
+        Self::read_to_try(path, GIVEN_OUT)
+    }
+
+    pub fn from_bytes(file: impl Into<Bytes>) -> Result<Self> {
+        Self::from_bytes_to_try(file, GIVEN_OUT)
+    }
+
+    /// The same for somebody who tries a form that isn't given out yet: it takes packs up to the form `newest`, if this
+    /// crate understands it. Nothing that's for others may call it.
+    pub fn read_to_try(path: impl AsRef<Path>, newest: u32) -> Result<Self> {
         let path = path.as_ref();
         let read = || -> std::io::Result<Vec<u8>> {
             let mut data = Vec::new();
             File::open(path)?.take(MOST_IN_FILE + 1).read_to_end(&mut data)?;
             Ok(data)
         };
-        let data = read().map_err(|error| Error::new(error.to_string())).and_then(Self::from_bytes);
+        let data = read()
+            .map_err(|error| Error::new(error.to_string()))
+            .and_then(|data| Self::from_bytes_to_try(data, newest));
         data.map_err(|error| error.at(path.display()))
     }
 
-    pub fn from_bytes(file: impl Into<Bytes>) -> Result<Self> {
+    /// [`Self::read_to_try`] for a file that's in memory.
+    pub fn from_bytes_to_try(file: impl Into<Bytes>, newest: u32) -> Result<Self> {
         let file: Bytes = file.into();
         if file.len() as u64 > MOST_IN_FILE {
             return Err(Error::new(format!("it's larger than a {WORD} can be")));
@@ -77,12 +90,13 @@ impl Pack {
         };
         // Before the sum, because a later form may have another.
         let form = word(MAGIC.len())?;
-        if form > FORM {
+        if form > newest.min(FORM) {
             return Err(Error::new(format!(
-                "this {WORD} has the form {form}, and needs a newer program than this one"
+                "this {WORD} has the form {form}, and needs a newer program than this one. Get the newest Zenith Installer \
+                 from {NEWEST}"
             )));
         }
-        if form != FORM {
+        if form == 0 {
             return Err(Error::new(format!("there's no {WORD} with the form {form}")));
         }
         let sum = file.get(SUM_AT..SUMMED_AT).ok_or_else(cut_off)?;
@@ -99,6 +113,12 @@ impl Pack {
             let error = text::of_others(error);
             Error::new(format!("its list can't be read, so nothing of it is used: {error}"))
         })?;
+        if list.form() != form {
+            let needed = list.form();
+            return Err(Error::new(format!(
+                "it says that it has the form {form}, and what's in it has the form {needed}"
+            )));
+        }
         let blocks = check(&list, end, file.len())?;
         Ok(Self { list, file, blocks })
     }
@@ -119,7 +139,7 @@ impl Pack {
     }
 
     /// The pack's own bytes with this number.
-    pub(crate) fn block(&self, number: usize) -> Result<Bytes> {
+    pub fn own_bytes(&self, number: usize) -> Result<Bytes> {
         unpack(&self.file[self.blocks[number].clone()], self.list.blocks[number].size).map(Bytes::from)
     }
 }
@@ -239,7 +259,8 @@ fn check_originals(originals: &[Original]) -> Result<()> {
 }
 
 fn check_original(original: &Original) -> Result<()> {
-    kind::check_original(original.kind)?;
+    let is_of_a_car = original.file.to_ascii_uppercase().starts_with(CARS);
+    kind::check_original(original.kind, is_of_a_car)?;
     path::check(&original.file)?;
     if original.stream >= STREAMS {
         return Err(Error::new("a bundle has four streams, 0 to 3"));
@@ -269,8 +290,18 @@ fn check_made(list: &List) -> Result<()> {
         {
             return wrong("has a path that's longer than any object is deep");
         }
-        let Made::Bytes { kind, block, data, imports, graphics } = made else { continue };
-        kind::check_made(*kind).map_err(|error| error.at(format!("resource {number}")))?;
+        if let Made::Moved { of, meshes, by: _ } = made {
+            let original = &list.originals[*of];
+            let is_of_a_car = original.file.to_ascii_uppercase().starts_with(CARS);
+            if original.kind != ResourceType::RENDERABLE || !is_of_a_car {
+                return wrong("moves something that isn't a model of a car");
+            }
+            if meshes.is_empty() || !meshes.is_sorted_by(|one, next| one < next) {
+                return wrong("has to name the parts that move, each once and in their order");
+            }
+        }
+        let Some(Pieces { kind, block, data, imports, graphics }) = made.pieces() else { continue };
+        kind::check_made(kind).map_err(|error| error.at(format!("resource {number}")))?;
         let mut ours = 0;
         for part in [data, imports, graphics] {
             let size: u64 = part.iter().map(Piece::size).sum();
@@ -287,7 +318,7 @@ fn check_made(list: &List) -> Result<()> {
         }
         let is_no_widget = |piece: &Piece| {
             let (Piece::Theirs(within) | Piece::Changed { changed: within, .. }) = piece else { return false };
-            let is_one = *kind == ResourceType::TEXT_FILE && list.originals[within.of].kind == ResourceType::TEXT_FILE;
+            let is_one = kind == ResourceType::TEXT_FILE && list.originals[within.of].kind == ResourceType::TEXT_FILE;
             within.part == Part::Widget && !is_one
         };
         if [data, imports, graphics].into_iter().flatten().any(is_no_widget) {
@@ -297,7 +328,7 @@ fn check_made(list: &List) -> Result<()> {
             let Piece::Changed { changed, .. } = piece else { return false };
             !list.originals[changed.of].file.to_ascii_uppercase().starts_with(CARS)
         };
-        if *kind == ResourceType::RENDERABLE && graphics.iter().any(not_of_a_car) {
+        if kind == ResourceType::RENDERABLE && graphics.iter().any(not_of_a_car) {
             return wrong("changes the graphics of a model, and only a car's can lose bones");
         }
         if !imports.iter().map(Piece::size).sum::<u64>().is_multiple_of(IMPORT as u64) {
@@ -305,8 +336,8 @@ fn check_made(list: &List) -> Result<()> {
         }
         let there = match block {
             None => 0,
-            Some(block) if !used.insert(*block) => return wrong("uses a block that another one has"),
-            Some(block) => match list.blocks.get(*block) {
+            Some(block) if !used.insert(block) => return wrong("uses a block that another one has"),
+            Some(block) => match list.blocks.get(block) {
                 Some(block) => u64::from(block.size),
                 None => return wrong("needs a block that isn't in its list"),
             },
@@ -352,6 +383,9 @@ fn check_files(list: &List) -> Result<()> {
         check_change(change, list).map_err(|error| error.at(&change.path))?;
         originals.extend(change.put.iter().filter_map(|put| put.was).chain(change.take_out.iter().map(|out| out.was)));
         made.extend(change.put.iter().map(|put| put.made));
+    }
+    if list.form() > 1 {
+        list.check_cars()?;
     }
     if !list.files.is_sorted_by(|one, next| one.path < next.path) {
         return Err(Error::new("its files aren't in order"));
@@ -416,6 +450,7 @@ fn check_frame(NewFile { streams, default }: &NewFile, change: &Change, list: &L
         Made::Fields { .. } => ResourceType::GENESYS_OBJECT,
         Made::Texts { .. } => ResourceType::LANGUAGE,
         Made::Bytes { kind, .. } => *kind,
+        Made::Moved { .. } | Made::Model { .. } => ResourceType::RENDERABLE,
     });
     if kind != Some(ResourceType::GENESYS_OBJECT) {
         return Err(Error::new("what it starts with isn't an object in its first stream").at(id));

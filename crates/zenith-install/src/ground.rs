@@ -41,13 +41,20 @@ const RULES: [(&str, &[&str]); 3] = [
     ("PHYSICS/DAMPINGCONSTRAINTSLIST.BNDL", &["Genesys.Gen.Physics.DampingConstraint"]),
 ];
 
-/// Why a pack can't go into a copy that's for playing with others, if it can't.
-pub(crate) fn refuses(pack: &Pack, fit: &Fit, base: &Game) -> Result<Option<String>> {
+/// Why a pack can't go into a copy that's for playing with others, or into somebody's own game, if it can't.
+pub(crate) fn refuses(pack: &Pack, fit: &Fit, base: &Game, is_own: bool) -> Result<Option<String>> {
     let because = |what: &str| {
-        Some(format!(
-            "This mod changes {what}. On a server everybody needs the same, so it can't go into this copy yet. Ask your \
-             host to put it into theirs."
-        ))
+        Some(if is_own {
+            format!(
+                "This mod changes {what}. Everybody who plays together needs the same, and this is the game that you also \
+                 go online with."
+            )
+        } else {
+            format!(
+                "This mod changes {what}. On a server everybody needs the same, so it can't go into this copy yet. Ask \
+                 your host to put it into theirs."
+            )
+        })
     };
     for change in &pack.list().files {
         let path = change.path.to_ascii_uppercase();

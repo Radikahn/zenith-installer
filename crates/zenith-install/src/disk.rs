@@ -57,12 +57,7 @@ impl Disk {
     pub(crate) fn may_replace(&self, path: &Path) -> Result<()> {
         let is_marked = || fs::symlink_metadata(path).is_ok_and(|about| about.permissions().readonly());
         if (self.minds_marks || cfg!(windows)) && is_marked() {
-            return Err(Error::new(format!(
-                "Nothing was changed, because {} is marked as read-only, and Windows lets nobody replace such a file. \
-                 Right-click the folder of your copy, choose \"Properties\", take away \"Read-only\" for everything in \
-                 it, then try again.",
-                shown(path)
-            )));
+            return Err(Error::marked(path));
         }
         Ok(())
     }

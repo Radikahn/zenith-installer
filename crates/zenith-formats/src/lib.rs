@@ -14,11 +14,10 @@
 //! | Names of the database's fields | [`NameHash`], [`Names`] |
 //! | The list of cars | [`vehicles`] |
 //! | The game's texts, in fourteen languages | [`texts`] |
-//! | The places in the world where something happens | [`triggers`] |
-//! | Jack spots and races for a new car | [`gameplay`] |
-//! | What burns, smokes and sparks, and in which colours | [`effects`] |
 //! | The state machine: what the game does next | [`states`] |
 //! | What's sold separately, and which changes that rules out | [`sold`] |
+//!
+//! Whatever other modules there are stand further down, each with a line on what it's for.
 //!
 //! ```
 //! use zenith_formats::{Bundle, Import, Resource, ResourceId, ResourceType};

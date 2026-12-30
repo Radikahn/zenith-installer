@@ -3,6 +3,9 @@
 // Each test program has its own copy of this, and none needs all of it.
 #![allow(dead_code)]
 
+#[path = "../../../zenith-formats/tests/common/states.rs"]
+pub mod states;
+
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -13,10 +16,13 @@ use tempfile::TempDir;
 use zenith_find::GAME_PROGRAM;
 use zenith_formats::genesys::{Field, Native, OBJECT, STRING, Storage, Struct, Type, Types, UNIQUE_ID, Value};
 use zenith_formats::sold::THE_GAME;
+use zenith_formats::states::{Links, StateMachine, Way};
 use zenith_formats::texts::Texts;
 use zenith_formats::vehicles::{Layout, Vehicle, VehicleList};
 use zenith_formats::{Bundle, DatabaseId, Import, NameHash, Resource, ResourceId, ResourceType as Kind};
-use zenith_pack::{About, Block, Change, FORM, Fit, Game, List, MAGIC, Made, Original, Pack, Problem, Put, sum_of};
+use zenith_pack::{
+    About, Block, Change, FORM, Fit, Game, List, MAGIC, Made, Original, Pack, Piece, Problem, Put, sum_of,
+};
 
 /// What a player reads of anything that another game or another version may have.
 pub const UNKNOWN: &str = "this isn't laid out as the game has it. Maybe it's made for another game, or for another \
@@ -70,6 +76,11 @@ pub fn curve() -> ResourceId {
     DatabaseId::new(50_009).into()
 }
 
+/// What has a list of keys, each with its time, and none with a number of its own.
+pub fn timeline() -> ResourceId {
+    DatabaseId::new(50_010).into()
+}
+
 const INT: ResourceId = ResourceId(0x10);
 const FLOAT: ResourceId = ResourceId(0x11);
 const CHAR: ResourceId = ResourceId(0x13);
@@ -80,6 +91,8 @@ const NAMELESS: ResourceId = ResourceId(0x0100_0000_0000_0004);
 const UNLOCK: ResourceId = ResourceId(0x0100_0000_0000_0005);
 const SCRIPTED: ResourceId = ResourceId(0x0100_0000_0000_0006);
 const CURVE: ResourceId = ResourceId(0x0100_0000_0000_0007);
+const TIMELINE: ResourceId = ResourceId(0x0100_0000_0000_0008);
+const KEY: ResourceId = ResourceId(0x0100_0000_0000_0009);
 const PACK: NameHash = NameHash(0x2E1D_66C7);
 
 fn all_types() -> Vec<Type> {
@@ -112,6 +125,12 @@ fn all_types() -> Vec<Type> {
         Field::new("PointsCount", INT, 20, 4),
         Field::new("About", STRING, 24, 8),
     ];
+    let timeline = vec![
+        own.clone(),
+        Field::new("Keys", KEY, 16, 8).stored(Storage::LIST).counted_by(2),
+        Field::new("KeysCount", INT, 20, 4),
+    ];
+    let key = vec![Field::new("Time", FLOAT, 0, 4), Field::new("Value", FLOAT, 4, 4)];
     vec![
         Type::new(INT, Native::Integer, 4, 2),
         Type::new(FLOAT, Native::Float, 4, 2),
@@ -122,6 +141,8 @@ fn all_types() -> Vec<Type> {
         object(SCREEN, 40).named("Made.Up.Screen").with_fields(screen),
         object(SCRIPTED, 40).named("Made.Up.ScreenScript").with_fields(scripted),
         object(CURVE, 32).named("Made.Up.Curve").with_fields(curve),
+        object(TIMELINE, 24).named("Made.Up.Timeline").with_fields(timeline),
+        Type::new(KEY, Native::Struct, 8, 2).named("Made.Up.Key").with_fields(key),
         object(NAMELESS, 16).with_fields(vec![own.clone()]),
         object(UNLOCK, 16).named("Made.Up.GameUnlock").with_fields(vec![own]),
         text,
@@ -182,6 +203,18 @@ pub fn a_curve(number: i64, points: &[f32], about: &str) -> Struct {
     let mut object = new(CURVE, number);
     object.set_field("Points", points.iter().map(|point| Value::from(*point)).collect::<Vec<_>>()).unwrap();
     object.set_field("About", about).unwrap();
+    object
+}
+
+pub fn a_timeline(keys: &[(f32, f32)]) -> Struct {
+    let keys = keys.iter().map(|(time, value)| {
+        let mut key = types().empty(KEY).unwrap();
+        key.set_field("Time", *time).unwrap();
+        key.set_field("Value", *value).unwrap();
+        Value::from(key)
+    });
+    let mut object = new(TIMELINE, 50_010);
+    object.set_field("Keys", keys.collect::<Vec<_>>()).unwrap();
     object
 }
 
@@ -252,7 +285,7 @@ pub fn player() -> Player {
     let script = text_file(SCRIPT, "print('a script of the game, with enough in it')");
     let small = Resource::new(SMALL, Kind::TEXTURE, vec![1; 8]);
     let paint = |id, shade| Resource::new(id, Kind::TEXTURE, vec![shade; 64]);
-    let states = Resource::new(STATES, Kind::HSM_DATA, vec![3; 64]);
+    let states = resource_of(&the_states());
     let scripted = object(scripted(), &a_scripted(50_008, "Pause"));
     let screens =
         [object(screen(), &the_screen()), scripted, picture(PICTURE, 5), material(PICTURE), widget, script, small];
@@ -383,7 +416,9 @@ pub fn file(mut list: List, blocks: &[&[u8]]) -> Vec<u8> {
     let sizes = blocks.iter().zip(&packed);
     list.blocks =
         sizes.map(|(block, packed)| Block { packed: packed.len() as u32, size: block.len() as u32 }).collect();
-    file_of(&serde_json::to_value(list).unwrap(), &packed.concat())
+    let form = list.form();
+    let file = file_of(&serde_json::to_value(list).unwrap(), &packed.concat());
+    with_form(form, &file[0x2C..])
 }
 
 /// The file with whatever somebody claims to be a list, and what lies behind it.
@@ -395,11 +430,19 @@ pub fn file_of(list: &Json, behind: &[u8]) -> Vec<u8> {
 }
 
 pub fn with_sum(summed: &[u8]) -> Vec<u8> {
-    [&MAGIC[..], &FORM.to_le_bytes(), Sha256::digest(summed).as_slice(), summed].concat()
+    with_form(1, summed)
+}
+
+pub fn with_form(form: u32, summed: &[u8]) -> Vec<u8> {
+    [&MAGIC[..], &form.to_le_bytes(), Sha256::digest(summed).as_slice(), summed].concat()
+}
+
+pub fn read_any(file: Vec<u8>) -> zenith_pack::Result<Pack> {
+    Pack::from_bytes_to_try(file, FORM)
 }
 
 pub fn read(list: List, blocks: &[&[u8]]) -> Pack {
-    Pack::from_bytes(file(list, blocks)).unwrap()
+    read_any(file(list, blocks)).unwrap()
 }
 
 pub fn files_in(folder: &Path) -> Vec<String> {
@@ -417,4 +460,57 @@ pub fn files_in(folder: &Path) -> Vec<String> {
     }
     found.sort();
     found
+}
+
+// ---- the state machine --------------------------------------------------------------------------
+
+/// The made-up one, with enough in the places for new states, and at the fair, to make room for something.
+pub fn the_states() -> StateMachine {
+    let mut machine = states::made_up();
+    for place in [states::TITLE, states::VIDEO] {
+        machine.state_mut(place).unwrap().parameters = vec![states::parameter("TEXT", &format!("{place} ").repeat(90))];
+    }
+    for at in 0..40 {
+        let way = states::into(states::TITLE);
+        machine.set_exit(states::FAIR, states::VIDEO, states::name(&format!("WAY {at}")), way).unwrap();
+    }
+    machine
+}
+
+pub fn resource_of(machine: &StateMachine) -> Resource {
+    Resource::new(STATES, Kind::HSM_DATA, machine.to_bytes().unwrap())
+}
+
+/// A pack by somebody who has only this mod, and so starts with the first place.
+pub fn of_states(title: &str, change: impl FnOnce(&mut StateMachine)) -> Pack {
+    let data = resource_of(&built(change)).data().unwrap().to_vec();
+    let ours = vec![Piece::Ours { ours: data.len() as u32 }];
+    let made = Made::Bytes { kind: Kind::HSM_DATA, block: Some(0), data: ours, imports: vec![], graphics: vec![] };
+    let mut list = one(&player(), TWO, STATES, vec![], made);
+    list.about.title = title.into();
+    read(list, &[&data])
+}
+
+pub fn built(change: impl FnOnce(&mut StateMachine)) -> StateMachine {
+    let mut machine = the_states();
+    change(&mut machine);
+    // As a build leaves it: no larger than the game's.
+    let unused: Vec<_> = Links::new(&machine).unused().iter().map(|state| state.number).collect();
+    machine.no_larger(the_states().to_bytes().unwrap().len(), unused).unwrap();
+    machine
+}
+
+pub fn a_screen_called(called: &'static str) -> Pack {
+    of_states(called, |machine| add_screen(machine, called))
+}
+
+pub fn add_screen(machine: &mut StateMachine, called: &str) {
+    let new = machine.one_like(states::ITEMS, states::TITLE, called, &[].into()).unwrap();
+    machine.take_over(states::TITLE, new).unwrap();
+    machine.set_exit(states::MENU, states::ITEMS, states::name(called), states::into(states::TITLE)).unwrap();
+    machine.set_exit(states::MENU, states::TITLE, states::name("BACK"), states::into(states::ITEMS)).unwrap();
+}
+
+pub fn leading(network: u32, state: u32, exit: &'static str, way: Way) -> Pack {
+    of_states(exit, |machine| drop(machine.set_exit(network, state, states::name(exit), way).unwrap()))
 }

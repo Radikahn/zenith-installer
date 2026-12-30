@@ -1,4 +1,4 @@
-# GPUI follows the newest stable Rust, and pins this one itself.
+# The newest stable Rust, and the same one for everybody who builds this.
 [toolchain]
 channel = "1.100.1"
 components = ["rustfmt", "clippy"]
